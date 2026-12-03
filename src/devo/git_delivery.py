@@ -1,4 +1,4 @@
-﻿from __future__ import annotations
+from __future__ import annotations
 
 import fnmatch
 import json
@@ -371,19 +371,24 @@ def _scan_secret_signals(repo_path: Path, files: Iterable[GitFileState]) -> list
             data = full_path.read_bytes()
         except OSError:
             continue
-        if b"\x00" in data[:4096]:
-            continue
-        try:
-            text = data.decode("utf-8")
-        except UnicodeDecodeError:
-            continue
-        for signal_type, pattern in SECRET_PATTERNS:
-            if _pattern_has_real_secret_value(pattern, text):
-                key = (item.path, signal_type)
-                if key not in seen:
-                    seen.add(key)
-                    signals.append(GitSecretSignal(path=item.path, signal_type=signal_type))
+        for signal_type in secret_signal_types(data):
+            key = (item.path, signal_type)
+            if key not in seen:
+                seen.add(key)
+                signals.append(GitSecretSignal(path=item.path, signal_type=signal_type))
     return signals
+
+
+def secret_signal_types(data: bytes) -> tuple[str, ...]:
+    """Scan exact candidate bytes using the existing delivery patterns."""
+    if b"\x00" in data[:4096]:
+        return ()
+    try:
+        text = data.decode("utf-8")
+    except UnicodeDecodeError:
+        return ()
+    return tuple(signal_type for signal_type, pattern in SECRET_PATTERNS
+                 if _pattern_has_real_secret_value(pattern, text))
 
 
 def _pattern_has_real_secret_value(pattern: re.Pattern[str], text: str) -> bool:

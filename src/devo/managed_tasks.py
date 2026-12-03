@@ -1,0 +1,410 @@
+"""Fixture workspace, decision and validation transitions on the shared task ledger."""
+
+from contextlib import closing
+from dataclasses import replace
+import json
+from pathlib import Path
+import sqlite3
+import subprocess
+import sys
+from typing import TYPE_CHECKING
+from uuid import uuid4
+
+from .schemas import ValidationRunStatus
+from .task_worktrees import FixtureWorktrees, TaskWorkspace, WorkspaceError, fixture_path
+from .validation_runner import MAX_TERMINAL_OUTPUT_CHARS
+from .worker import ApprovalKind, EventKind, NativeSession, WorkerEvent
+
+if TYPE_CHECKING:
+    from .task_ledger import Claim, TaskLedger
+
+
+# The command executes fixed fixture code. Candidate bytes are read as data.
+_FIXTURE_CHECK = (
+    "import sys; "
+    "ok = sys.stdin.buffer.read().decode('utf-8').strip() == 'READY'; "
+    "print('fixture result ready' if ok else 'fixture result failed'); sys.exit(0 if ok else 1)"
+)
+VALIDATION_ID = "fixture-result"
+_CHECK_ARGV = (sys.executable, "-I", "-B", "-c", _FIXTURE_CHECK)
+
+
+class ManagedTasks:
+    def __init__(self, ledger: "TaskLedger", root: Path) -> None:
+        self.ledger = ledger
+        self.worktrees = FixtureWorktrees(root)
+
+    def register_project(self, project_id: str, files: dict[str, str], *, group: str = "simulated") -> Path:
+        if not project_id.strip() or not group.strip():
+            raise ValueError("Project and capacity group are required")
+        with self.ledger._write() as db:
+            if db.execute("SELECT 1 FROM projects WHERE id = ?", (project_id,)).fetchone():
+                raise ValueError("Project is already registered")
+            repo = self.worktrees.create_repository(files)
+            db.execute("INSERT INTO projects VALUES (?, ?, ?, ?)",
+                       (project_id, str(repo.primary), group, self.ledger.now()))
+            db.execute("INSERT INTO fixture_projects VALUES (?, ?, ?, ?)",
+                       (project_id, str(repo.root), repo.token, repo.base))
+            return repo.primary
+
+    @staticmethod
+    def save_scope(db: sqlite3.Connection, task) -> None:
+        project = db.execute("SELECT 1 FROM fixture_projects WHERE project_id = ?", (task.project_id,)).fetchone()
+        if project is None and not task.allowed_paths and task.validation_id is None:
+            return
+        if (project is None or task.approval_ref is None or not task.allowed_paths
+                or task.validation_id != VALIDATION_ID):
+            raise ValueError("Fixture work requires exact path scope, registered validation, and approval evidence")
+        paths = tuple(fixture_path(name) for name in task.allowed_paths)
+        if len(set(paths)) != len(paths):
+            raise ValueError("Duplicate fixture paths")
+        db.execute("INSERT INTO fixture_scopes (task_id, paths, validation_id) VALUES (?, ?, ?)",
+                   (task.id, json.dumps(paths), task.validation_id))
+
+    def _repository(self, row):
+        if Path(row["root"]) != self.worktrees.root:
+            raise WorkspaceError("Fixture root does not match the registered project")
+        repo = self.worktrees.repository(row["repository_token"], row["repository_base"])
+        if repo.primary != Path(row["primary_path"]):
+            raise WorkspaceError("Primary fixture checkout identity changed")
+        return replace(repo, base=row["authorized_base"])
+
+    @staticmethod
+    def _binding(db: sqlite3.Connection, task_id: str):
+        return db.execute("""
+            SELECT fp.root, fp.token AS repository_token, fp.base AS repository_base,
+                   p.workspace AS primary_path, fs.paths, fs.validation_id, fs.approved_base,
+                   COALESCE(fs.approved_base, fp.base) AS authorized_base,
+                   w.*
+            FROM tasks t JOIN projects p ON p.id = t.project_id
+            JOIN fixture_projects fp ON fp.project_id = p.id JOIN fixture_scopes fs ON fs.task_id = t.id
+            LEFT JOIN task_workspaces w ON w.task_id = t.id WHERE t.id = ?
+        """, (task_id,)).fetchone()
+
+    def _evidence(self, row):
+        repo = self._repository(row)
+        workspace = TaskWorkspace(Path(row["path"]), row["branch"], row["token"])
+        if row["base"] != repo.base:
+            raise WorkspaceError("Workspace base differs from registered fixture base")
+        return self.worktrees.evidence(repo, workspace, tuple(json.loads(row["paths"])))
+
+    def prepare(self, claim: "Claim") -> "Claim | None":
+        ledger = self.ledger
+        with ledger._write() as db:
+            ledger._owned(db, claim, "claimed")
+            row = self._binding(db, claim.task_id)
+            if row is None:
+                return claim
+            new = row["token"] is None
+            if new:
+                try:
+                    repo = self._repository(row)
+                    workspace = self.worktrees.workspace(repo, uuid4().hex)
+                except (OSError, ValueError, WorkspaceError) as exc:
+                    self._reject(db, claim, exc)
+                    return None
+                db.execute("""
+                    INSERT INTO task_workspaces (task_id, token, path, branch, base, lifecycle, updated_at)
+                    VALUES (?, ?, ?, ?, ?, 'allocating', ?)
+                """, (claim.task_id, workspace.token, str(workspace.path), workspace.branch, repo.base, ledger.now()))
+                row = self._binding(db, claim.task_id)
+        try:
+            if new:
+                self.worktrees.allocate(repo, workspace)
+            elif row["lifecycle"] not in ("parked", "ready"):
+                raise WorkspaceError("A previous allocation or execution has unresolved ownership")
+            evidence = self._evidence(row)
+            if (new and evidence.changed) or (not new and evidence.digest != row["digest"]):
+                raise WorkspaceError("Workspace content changed outside the recorded task execution")
+        except (OSError, ValueError, WorkspaceError) as exc:
+            with ledger._write() as db:
+                ledger._owned(db, claim, "claimed")
+                self._reject(db, claim, exc)
+            return None
+        with ledger._write() as db:
+            ledger._owned(db, claim, "claimed")
+            self._save_evidence(db, claim.task_id, "running", evidence)
+            db.execute("UPDATE attempts SET workspace = ? WHERE id = ?", (row["path"], claim.attempt_id))
+        return replace(claim, workspace=Path(row["path"]))
+
+    def _reject(self, db, claim, exc):
+        ledger = self.ledger
+        self._set_workspace_state(db, claim.task_id, "blocked")
+        ledger._phase(db, claim.attempt_id, "stopped")
+        ledger._task_state(db, claim.task_id, "blocked", "workspace_drift")
+        ledger._history(db, claim.task_id, claim.attempt_id, "workspace_rejected", {"reason": str(exc)[:400]})
+        db.execute("DELETE FROM leases WHERE attempt_id = ?", (claim.attempt_id,))
+
+    def _save_evidence(self, db, task, state, evidence, *, producer=None):
+        db.execute("""
+            UPDATE task_workspaces SET lifecycle = ?, digest = ?, dirty_paths = ?, updated_at = ?,
+                candidate_attempt_id = ? WHERE task_id = ?
+        """, (state, evidence.digest, json.dumps(evidence.changed), self.ledger.now(), producer, task))
+
+    def _set_workspace_state(self, db, task, state):
+        db.execute("""
+            UPDATE task_workspaces SET lifecycle = ?, updated_at = ?, candidate_attempt_id = NULL
+            WHERE task_id = ?
+        """, (state, self.ledger.now(), task))
+
+    def verify_dispatch(self, db, attempt):
+        row = self._binding(db, attempt["task_id"])
+        if row is None:
+            return
+        if (row["lifecycle"] != "running" or attempt["workspace"] != row["path"]
+                or self._evidence(row).digest != row["digest"]):
+            raise WorkspaceError("The attempt does not own the recorded workspace content")
+        if row["approved_base"] is not None:
+            from .task_delivery import ManagedTaskDelivery
+            ManagedTaskDelivery(self.ledger).verify_baseline(db, attempt["task_id"], row["approved_base"])
+
+    def bind_decision(self, db, attempt, request_id: str, event: WorkerEvent) -> None:
+        row = self._binding(db, attempt["task_id"])
+        if row is None:
+            return
+        if event.kind is EventKind.INPUT_REQUESTED:
+            category = "implementation" if any(
+                question.header.casefold().startswith(("design", "architecture"))
+                for question in event.decision.questions
+            ) else "requirement"
+        else:
+            category = "security" if event.decision.kind is ApprovalKind.PERMISSIONS else "approval"
+        db.execute("""
+            UPDATE decisions SET category = ?, workspace_token = ?, native_session_id = ?
+            WHERE attempt_id = ? AND request_id = ? AND category IS NULL
+        """, (category, row["token"], attempt["session_id"], attempt["id"], request_id))
+
+    def _escalate(self, db, attempt, row, digest, category, question):
+        db.execute("""
+            INSERT INTO decisions (attempt_id, request_id, kind, payload, created_at, category,
+                                   workspace_token, native_session_id, candidate_digest, candidate_base)
+            VALUES (?, ?, 'input_requested', ?, ?, ?, ?, ?, ?, ?)
+        """, (attempt["id"], json.dumps(f"operator:{uuid4().hex}"), json.dumps({"question": question}),
+              self.ledger.now(), category, row["token"], attempt["session_id"], digest, row["base"]))
+
+    def on_terminal(self, db, attempt, status, reason):
+        row = self._binding(db, attempt["task_id"])
+        if row is None:
+            return status, reason
+        try:
+            evidence = self._evidence(row)
+        except (OSError, ValueError, WorkspaceError) as exc:
+            self._set_workspace_state(db, attempt["task_id"], "blocked")
+            self.ledger._history(db, attempt["task_id"], attempt["id"], "workspace_rejected",
+                                 {"reason": str(exc)[:400]})
+            return "blocked", "workspace_drift"
+        if status == "candidate" and not evidence.changed:
+            self._save_evidence(db, attempt["task_id"], "blocked", evidence)
+            return "blocked", "missing_candidate_changes"
+        state = ("candidate" if status == "candidate" else "parked"
+                 if status == "waiting_decision" or reason == "waiting_capacity" else "blocked")
+        producer = attempt["id"] if state == "candidate" else None
+        self._save_evidence(db, attempt["task_id"], state, evidence, producer=producer)
+        if status == "waiting_decision":
+            db.execute("UPDATE decisions SET candidate_digest = ? WHERE attempt_id = ?",
+                       (evidence.digest, attempt["id"]))
+        if status == "candidate":
+            self._escalate(db, attempt, row, evidence.digest, "review", "Review the exact candidate content.")
+        return status, reason
+
+    def inbox(self) -> list[dict]:
+        with closing(self.ledger._connect()) as db:
+            rows = db.execute("""
+                SELECT d.*, a.task_id, s.provider, s.thread_id, s.native_session_id AS session,
+                       a.turn_id, w.path AS workspace
+                FROM decisions d JOIN attempts a ON a.id = d.attempt_id
+                JOIN provider_sessions s ON s.id = d.native_session_id
+                JOIN task_workspaces w ON w.token = d.workspace_token
+                ORDER BY d.created_at, d.rowid
+            """)
+            return [dict(row) | {"request_id": json.loads(row["request_id"]), "payload": json.loads(row["payload"])}
+                    for row in rows]
+
+    def respond(
+        self, *, task_id: str, attempt_id: str, request_id: int | str, session: NativeSession,
+        workspace_token: str, authority: str, response: str, reject: bool = False,
+    ) -> None:
+        if not authority.strip() or not response.strip() or len(response) > 4000:
+            raise ValueError("Provide the response authority and a bounded decision")
+        ledger = self.ledger
+        with ledger._write() as db:
+            decision = db.execute("""
+                SELECT d.*, a.task_id, a.phase, t.status, a.rowid AS ordinal
+                FROM decisions d JOIN attempts a ON a.id = d.attempt_id JOIN tasks t ON t.id = a.task_id
+                WHERE d.attempt_id = ? AND d.request_id = ?
+            """, (attempt_id, json.dumps(request_id))).fetchone()
+            row = self._binding(db, task_id)
+            if (
+                not decision or decision["task_id"] != task_id or decision["state"] != "pending"
+                or decision["phase"] != "stopped" or not row
+                or decision["workspace_token"] != workspace_token or row["token"] != workspace_token
+                or ledger._native_session(db, decision["native_session_id"]) != session
+                or db.execute("SELECT 1 FROM attempts WHERE task_id = ? AND rowid > ?",
+                              (task_id, decision["ordinal"])).fetchone()
+                or decision["candidate_digest"] is None or self._evidence(row).digest != decision["candidate_digest"]
+            ):
+                raise ValueError("Decision is stale or its task, session, or workspace does not match")
+            category = decision["category"]
+            if category in ("security", "approval") and not reject:
+                raise ValueError("Fixture permission requests can only be rejected")
+            if category in ("requirement", "implementation", "approval", "security"):
+                if decision["status"] != "waiting_decision":
+                    raise ValueError("Task is not parked on this provider decision")
+            elif category == "review":
+                candidate = self._candidate(db, attempt_id)
+                if (decision["candidate_base"] != candidate["candidate_base"]
+                        or decision["native_session_id"] != candidate["session_id"]
+                        or (not reject and response != "approve")):
+                    raise ValueError("Review requires an explicit decision on the current candidate")
+            state = "rejected" if reject else "answered"
+            db.execute("""
+                UPDATE decisions SET state = ?, response = ?, response_authority = ?, responded_at = ?
+                WHERE attempt_id = ? AND request_id = ?
+            """, (state, response, authority, ledger.now(), attempt_id, json.dumps(request_id)))
+            ledger._history(db, task_id, attempt_id, "operator_decision", {"category": category, "state": state})
+            if reject and category != "validation":
+                ledger._task_state(db, task_id, "blocked", "decision_rejected")
+            elif category in ("requirement", "implementation") and not db.execute("""
+                SELECT 1 FROM decisions WHERE attempt_id = ? AND state <> 'answered'
+            """, (attempt_id,)).fetchone():
+                ledger._task_state(db, task_id, "waiting_decision", "decision_answered")
+
+    def validate(self, attempt_id: str, command_id: str, *, timeout: float = 5) -> str:
+        if command_id != VALIDATION_ID or not 0 < timeout <= 30:
+            raise ValueError("Use a registered fixture validation and a bounded timeout")
+        ledger = self.ledger
+        with ledger._write() as db:
+            attempt = self._candidate(db, attempt_id)
+            row = self._binding(db, attempt["task_id"])
+            if row["validation_id"] != command_id:
+                raise ValueError("Command is outside the approved task scope")
+            evidence = self._evidence(row)
+            if evidence.digest != attempt["candidate_fingerprint"]:
+                raise WorkspaceError("Candidate changed before validation")
+            binding = self._identity(attempt)
+            db.execute("""
+                INSERT INTO task_validations (attempt_id, digest, command, status, started_at,
+                                              workspace_token, native_session_id, candidate_base)
+                VALUES (?, ?, ?, 'running', ?, ?, ?, ?)
+            """, (attempt_id, evidence.digest, json.dumps(_CHECK_ARGV), ledger.now(),
+                  attempt["candidate_workspace_token"], attempt["session_id"], attempt["candidate_base"]))
+        code, stdout, stderr = None, "", ""
+        try:
+            completed = subprocess.run(
+                _CHECK_ARGV, cwd=row["path"], env=self.worktrees.fixture_env(), capture_output=True,
+                input=evidence.validation_input or b"", timeout=timeout,
+            )
+            code = completed.returncode
+            stdout = completed.stdout.decode("utf-8", errors="replace")
+            stderr = completed.stderr.decode("utf-8", errors="replace")
+            if code < 0 or code == 0xC000013A:
+                status = "interrupted"
+            else:
+                status = ValidationRunStatus.PASSED if code == 0 else ValidationRunStatus.FAILED
+        except subprocess.TimeoutExpired as exc:
+            status = ValidationRunStatus.TIMED_OUT
+            stdout = (exc.stdout or b"").decode("utf-8", errors="replace")
+            stderr = (exc.stderr or b"").decode("utf-8", errors="replace")
+        except KeyboardInterrupt:
+            status = "interrupted"
+        except OSError as exc:
+            status, stderr = ValidationRunStatus.ERROR, str(exc)
+        with ledger._write() as db:
+            unchanged = False
+            try:
+                current = self._candidate(db, attempt_id)
+                current_row = self._binding(db, current["task_id"])
+                unchanged = (self._identity(current) == binding
+                             and self._evidence(current_row).digest == evidence.digest)
+            except (OSError, ValueError, WorkspaceError):
+                pass
+            if not unchanged:
+                status = ValidationRunStatus.ERROR
+                stderr = "Candidate changed during validation or lost its producing attempt."
+            updated = db.execute("""
+                UPDATE task_validations SET status = ?, exit_code = ?, stdout = ?, stderr = ?, finished_at = ?
+                WHERE attempt_id = ? AND status = 'running' AND digest = ?
+                  AND workspace_token = ? AND native_session_id = ? AND candidate_base = ?
+            """, (status, code, stdout[:MAX_TERMINAL_OUTPUT_CHARS], stderr[:MAX_TERMINAL_OUTPUT_CHARS],
+                  ledger.now(), attempt_id, evidence.digest, attempt["candidate_workspace_token"],
+                  attempt["session_id"], attempt["candidate_base"]))
+            if updated.rowcount != 1:
+                raise WorkspaceError("Validation evidence lost its original binding")
+            if unchanged and status is ValidationRunStatus.PASSED:
+                ledger._task_state(db, attempt["task_id"], "validated", None)
+            elif unchanged:
+                self._escalate(db, attempt, row, evidence.digest, "validation", "Review the non-passing validation.")
+        return str(status)
+
+    @staticmethod
+    def _identity(candidate):
+        return tuple(candidate[key] for key in (
+            "id", "task_id", "session_id", "turn_id", "workspace", "scope_digest",
+            "candidate_workspace_token", "candidate_base", "candidate_fingerprint",
+        ))
+
+    def _candidate(self, db, attempt_id):
+        row = db.execute("""
+            SELECT a.*, w.token AS candidate_workspace_token, w.base AS candidate_base,
+                   w.digest AS candidate_fingerprint
+            FROM attempts a JOIN tasks t ON t.id = a.task_id
+            JOIN task_workspaces w ON w.task_id = t.id AND w.candidate_attempt_id = a.id
+            JOIN provider_sessions s ON s.id = a.session_id AND s.task_id = a.task_id
+            JOIN fixture_projects fp ON fp.project_id = t.project_id
+            JOIN fixture_scopes fs ON fs.task_id = t.id
+            WHERE a.id = ? AND a.phase = 'stopped' AND a.provider_outcome = 'completed'
+              AND t.status IN ('candidate', 'validated') AND t.approval_ref = a.approval_ref
+              AND w.lifecycle = 'candidate' AND w.digest IS NOT NULL AND w.path = a.workspace
+              AND COALESCE(fs.approved_base, fp.base) = w.base AND a.turn_id IS NOT NULL
+        """, (attempt_id,)).fetchone()
+        if row is None:
+            raise ValueError("A stopped managed candidate with this producing attempt is required")
+        scope = db.execute("""
+            SELECT t.*, p.workspace, p.capacity_group, fp.root AS fixture_root, fp.token AS fixture_repo,
+                   COALESCE(fs.approved_base, fp.base) AS fixture_base,
+                   fs.paths AS fixture_paths, fs.validation_id AS fixture_validation
+            FROM tasks t JOIN projects p ON p.id = t.project_id
+            JOIN fixture_projects fp ON fp.project_id = p.id JOIN fixture_scopes fs ON fs.task_id = t.id
+            WHERE t.id = ?
+        """, (row["task_id"],)).fetchone()
+        if scope is None or self.ledger._scope_digest(scope) != row["scope_digest"]:
+            raise ValueError("Candidate scope differs from its producing attempt")
+        return row
+
+    @staticmethod
+    def _approved_evidence(db, attempt):
+        rows = db.execute("""
+            SELECT v.command, v.exit_code, v.started_at, v.finished_at,
+                   d.request_id, d.response_authority, d.responded_at
+            FROM task_validations v JOIN decisions d ON d.attempt_id = v.attempt_id
+            WHERE v.attempt_id = ? AND v.digest = ? AND v.workspace_token = ?
+              AND v.native_session_id = ? AND v.candidate_base = ? AND v.status = 'passed'
+              AND v.command = ? AND v.exit_code = 0 AND v.finished_at IS NOT NULL
+              AND d.category = 'review' AND d.state = 'answered' AND d.response = 'approve'
+              AND d.response_authority IS NOT NULL AND d.responded_at IS NOT NULL
+              AND d.candidate_digest = v.digest AND d.workspace_token = v.workspace_token
+              AND d.native_session_id = v.native_session_id AND d.candidate_base = v.candidate_base
+        """, (attempt["id"], attempt["candidate_fingerprint"], attempt["candidate_workspace_token"],
+              attempt["session_id"], attempt["candidate_base"], json.dumps(_CHECK_ARGV))).fetchmany(2)
+        return rows[0] if len(rows) == 1 else None
+
+    def delivery_ready(self, attempt_id: str) -> bool:
+        with closing(self.ledger._connect()) as db, db:
+            db.execute("BEGIN")
+            try:
+                attempt = self._candidate(db, attempt_id)
+                row = self._binding(db, attempt["task_id"])
+                current = self._evidence(row)
+            except (OSError, ValueError, WorkspaceError):
+                return False
+            if current.digest != row["digest"]:
+                return False
+            return self._approved_evidence(db, attempt) is not None
+
+    def workspaces(self) -> list[dict]:
+        with closing(self.ledger._connect()) as db:
+            return [dict(row) for row in db.execute("SELECT * FROM task_workspaces ORDER BY task_id")]
+
+    def validations(self) -> list[dict]:
+        with closing(self.ledger._connect()) as db:
+            return [dict(row) for row in db.execute("SELECT * FROM task_validations ORDER BY started_at")]

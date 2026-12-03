@@ -2498,6 +2498,15 @@ def run_delivery_runner_watch(
     return _finish_runner_watch(watch, status, blockers, warnings, steps, root, next_action=next_action)
 
 
+def run_managed_delivery_request(ledger, request_id: str, *, confirm_runner_delivery: bool = False) -> dict:
+    """Trusted runner entry point for an explicitly authorized disposable task worktree."""
+    if not confirm_runner_delivery:
+        raise ValueError("Explicit trusted fixture delivery confirmation is required.")
+    from .task_delivery import ManagedTaskDelivery
+
+    return ManagedTaskDelivery(ledger)._run(request_id)
+
+
 def run_delivery_runner_request(
     project_name: str,
     request_id: str,
