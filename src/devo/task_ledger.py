@@ -295,46 +295,56 @@ class TaskLedger:
                     VALUES (?, ?, ?, ?)
                 """, (group, now, identity.provider, identity.account_scope))
                 row = self._capacity_row(db, group, identity)
-            saved = json.loads(row["snapshot"]) if row["snapshot"] else {"buckets": []}
-            known_windows = (
-                {tuple(key) for key in json.loads(row["known_windows"])}
-                if row["known_windows"] is not None else {
-                    (bucket["bucket_id"], kind) for bucket in saved["buckets"]
-                    for kind in ("primary", "secondary") if bucket[kind] is not None
-                }
+            assessment, observation, wake = self._record_scheduled_capacity(
+                db, group, identity, capacity, now, row, metadata_error=metadata_error,
             )
-            assessment = assess_capacity(
-                capacity, identity, now, required_after=row["required_after"],
-                previous_telemetry=row["telemetry_at"], metadata_error=metadata_error,
-                known_windows=known_windows, reset_floor=row["reset_floor"], previously_blocked=bool(row["blocker"]),
-            )
-            rechecks, wake, floor = 0, None, None
-            if assessment.blocker:
-                rechecks = row["rechecks"]
-                if row["next_check_at"] is not None and row["next_check_at"] > row["observed_at"]:
-                    rechecks = min(rechecks + 1, len(BACKOFF_SECONDS))
-                wake, floor = next_check(assessment, now, row["reset_floor"], rechecks)
-            fresh = assessment.snapshot_at is not None
-            observed = (json.dumps(asdict(capacity), default=_json_datetime)
-                        if assessment.telemetry_at is not None else None)
-            serialized = observed if fresh else row["snapshot"]
-            coverage = row["known_windows"]
-            if assessment.known_windows is not None:
-                coverage = json.dumps(sorted(assessment.known_windows, key=lambda key: (key[0] or "", key[1])))
-            db.execute("""
-                UPDATE capacity SET provider = ?, account_scope = ?, state = ?, blocker = ?,
-                    ordinary_allowed = ?, observed_at = ?, snapshot = ?, snapshot_at = ?,
-                    next_check_at = ?, rechecks = ?, reset_floor = ?, required_after = ?,
-                    known_windows = ?, telemetry_at = COALESCE(?, telemetry_at)
-                WHERE group_id = ?
-            """, (identity.provider, identity.account_scope, assessment.state, assessment.blocker,
-                  capacity.ordinary_usage_allowed if fresh else None, now, serialized,
-                  assessment.snapshot_at if fresh else row["snapshot_at"], wake, rechecks, floor,
-                  row["required_after"] if assessment.blocker else None, coverage, assessment.telemetry_at, group))
-            observation = self._capacity_history(db, group, snapshot=observed, snapshot_at=assessment.telemetry_at)
             if assessment.blocker:
                 return None, "capacity_wait" if wake is not None else assessment.blocker
             return self._claim_task(db, owner, group, now, lease_seconds, identity, observation)
+
+    def _record_scheduled_capacity(
+        self, db: sqlite3.Connection, group: str, identity: CapacityIdentity,
+        capacity: AccountCapacity | None, now: float, row: sqlite3.Row, *,
+        metadata_error: str | None, required_windows=frozenset(),
+    ):
+        saved = json.loads(row["snapshot"]) if row["snapshot"] else {"buckets": []}
+        known_windows = (
+            {tuple(key) for key in json.loads(row["known_windows"])}
+            if row["known_windows"] is not None else {
+                (bucket["bucket_id"], kind) for bucket in saved["buckets"]
+                for kind in ("primary", "secondary") if bucket[kind] is not None
+            }
+        )
+        assessment = assess_capacity(
+            capacity, identity, now, required_after=row["required_after"],
+            previous_telemetry=row["telemetry_at"], metadata_error=metadata_error,
+            known_windows=known_windows | required_windows, reset_floor=row["reset_floor"], previously_blocked=bool(row["blocker"]),
+        )
+        rechecks, wake, floor = 0, None, None
+        if assessment.blocker:
+            rechecks = row["rechecks"]
+            if row["next_check_at"] is not None and row["next_check_at"] > row["observed_at"]:
+                rechecks = min(rechecks + 1, len(BACKOFF_SECONDS))
+            wake, floor = next_check(assessment, now, row["reset_floor"], rechecks)
+        fresh = assessment.snapshot_at is not None
+        observed = (json.dumps(asdict(capacity), default=_json_datetime)
+                    if assessment.telemetry_at is not None else None)
+        serialized = observed if fresh else row["snapshot"]
+        coverage = row["known_windows"]
+        if assessment.known_windows is not None:
+            coverage = json.dumps(sorted(assessment.known_windows, key=lambda key: (key[0] or "", key[1])))
+        db.execute("""
+            UPDATE capacity SET provider = ?, account_scope = ?, state = ?, blocker = ?,
+                ordinary_allowed = ?, observed_at = ?, snapshot = ?, snapshot_at = ?,
+                next_check_at = ?, rechecks = ?, reset_floor = ?, required_after = ?,
+                known_windows = ?, telemetry_at = COALESCE(?, telemetry_at)
+            WHERE group_id = ?
+        """, (identity.provider, identity.account_scope, assessment.state, assessment.blocker,
+              capacity.ordinary_usage_allowed if fresh else None, now, serialized,
+              assessment.snapshot_at if fresh else row["snapshot_at"], wake, rechecks, floor,
+              row["required_after"] if assessment.blocker else None, coverage, assessment.telemetry_at, group))
+        observation = self._capacity_history(db, group, snapshot=observed, snapshot_at=assessment.telemetry_at)
+        return assessment, observation, wake
 
     @staticmethod
     def _capacity_history(

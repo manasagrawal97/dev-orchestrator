@@ -145,8 +145,8 @@ def _input_request(payload: JsonObject) -> InputRequest:
     for item in items:
         question = object_value(item)
         raw_options = question.get("options")
-        allows_other = _boolean(question.get("isOther"))
-        secret = _boolean(question.get("isSecret"))
+        allows_other = _boolean(question.get("isOther", False))
+        secret = _boolean(question.get("isSecret", False))
         if (
             (raw_options is not None and not isinstance(raw_options, list))
             or allows_other is None or secret is None

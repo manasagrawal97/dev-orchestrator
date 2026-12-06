@@ -2,6 +2,7 @@
 
 from contextlib import closing
 from dataclasses import replace
+from hashlib import sha256
 import json
 from pathlib import Path
 import sqlite3
@@ -27,12 +28,28 @@ _FIXTURE_CHECK = (
 )
 VALIDATION_ID = "fixture-result"
 _CHECK_ARGV = (sys.executable, "-I", "-B", "-c", _FIXTURE_CHECK)
+PILOT_PROJECT = "devo-live-pilot"
+PILOT_VALIDATIONS = {
+    "P01": ("pilot-p01", "durations.py"),
+    "P02": ("pilot-p02", "labels.py"),
+    "P03": ("pilot-p03", "timer_cli.py"),
+}
+PILOT_VALIDATOR_SCRIPT = Path(__file__).with_name("_pilot_validator.py")
+
+
+def _validation_command(task_id, validation_id):
+    if validation_id == VALIDATION_ID:
+        return _CHECK_ARGV
+    if task_id in PILOT_VALIDATIONS and validation_id == PILOT_VALIDATIONS[task_id][0]:
+        return ("devo-pilot-fixed-validator", sha256(PILOT_VALIDATOR_SCRIPT.read_bytes()).hexdigest(), task_id)
+    raise ValueError("Unknown fixed fixture validation")
 
 
 class ManagedTasks:
     def __init__(self, ledger: "TaskLedger", root: Path) -> None:
         self.ledger = ledger
         self.worktrees = FixtureWorktrees(root)
+        self._pilot_validator = None
 
     def register_project(self, project_id: str, files: dict[str, str], *, group: str = "simulated") -> Path:
         if not project_id.strip() or not group.strip():
@@ -52,8 +69,11 @@ class ManagedTasks:
         project = db.execute("SELECT 1 FROM fixture_projects WHERE project_id = ?", (task.project_id,)).fetchone()
         if project is None and not task.allowed_paths and task.validation_id is None:
             return
+        pilot = PILOT_VALIDATIONS.get(task.id) if task.project_id == PILOT_PROJECT else None
         if (project is None or task.approval_ref is None or not task.allowed_paths
-                or task.validation_id != VALIDATION_ID):
+                or (task.project_id == PILOT_PROJECT and (pilot is None or (
+                    task.validation_id, task.allowed_paths) != (pilot[0], (pilot[1],))))
+                or (task.project_id != PILOT_PROJECT and task.validation_id != VALIDATION_ID)):
             raise ValueError("Fixture work requires exact path scope, registered validation, and approval evidence")
         paths = tuple(fixture_path(name) for name in task.allowed_paths)
         if len(set(paths)) != len(paths):
@@ -270,7 +290,9 @@ class ManagedTasks:
                 ledger._task_state(db, task_id, "waiting_decision", "decision_answered")
 
     def validate(self, attempt_id: str, command_id: str, *, timeout: float = 5) -> str:
-        if command_id != VALIDATION_ID or not 0 < timeout <= 30:
+        registered = (command_id == VALIDATION_ID
+                      or any(command_id == entry[0] for entry in PILOT_VALIDATIONS.values()))
+        if not registered or not 0 < timeout <= 30:
             raise ValueError("Use a registered fixture validation and a bounded timeout")
         ledger = self.ledger
         with ledger._write() as db:
@@ -282,18 +304,27 @@ class ManagedTasks:
             if evidence.digest != attempt["candidate_fingerprint"]:
                 raise WorkspaceError("Candidate changed before validation")
             binding = self._identity(attempt)
+            command = _validation_command(attempt["task_id"], command_id)
+            run_pilot = self._pilot_validator if command_id != VALIDATION_ID else None
+            if command_id != VALIDATION_ID and run_pilot is None:
+                raise ValueError("The confined pilot validator has not been bound")
+            if run_pilot is not None:
+                run_pilot.authorize(row["repository_token"])
             db.execute("""
                 INSERT INTO task_validations (attempt_id, digest, command, status, started_at,
                                               workspace_token, native_session_id, candidate_base)
                 VALUES (?, ?, ?, 'running', ?, ?, ?, ?)
-            """, (attempt_id, evidence.digest, json.dumps(_CHECK_ARGV), ledger.now(),
+            """, (attempt_id, evidence.digest, json.dumps(command), ledger.now(),
                   attempt["candidate_workspace_token"], attempt["session_id"], attempt["candidate_base"]))
         code, stdout, stderr = None, "", ""
         try:
-            completed = subprocess.run(
-                _CHECK_ARGV, cwd=row["path"], env=self.worktrees.fixture_env(), capture_output=True,
-                input=evidence.validation_input or b"", timeout=timeout,
-            )
+            if run_pilot is None:
+                completed = subprocess.run(
+                    _CHECK_ARGV, cwd=row["path"], env=self.worktrees.fixture_env(), capture_output=True,
+                    input=evidence.validation_input or b"", timeout=timeout,
+                )
+            else:
+                completed = run_pilot.run(attempt["task_id"], command[1], evidence, timeout=timeout)
             code = completed.returncode
             stdout = completed.stdout.decode("utf-8", errors="replace")
             stderr = completed.stderr.decode("utf-8", errors="replace")
@@ -307,7 +338,7 @@ class ManagedTasks:
             stderr = (exc.stderr or b"").decode("utf-8", errors="replace")
         except KeyboardInterrupt:
             status = "interrupted"
-        except OSError as exc:
+        except (OSError, RuntimeError, ValueError) as exc:
             status, stderr = ValidationRunStatus.ERROR, str(exc)
         with ledger._write() as db:
             unchanged = False
@@ -373,6 +404,10 @@ class ManagedTasks:
 
     @staticmethod
     def _approved_evidence(db, attempt):
+        row = db.execute("SELECT validation_id FROM fixture_scopes WHERE task_id = ?", (attempt["task_id"],)).fetchone()
+        if row is None:
+            return None
+        command = _validation_command(attempt["task_id"], row["validation_id"])
         rows = db.execute("""
             SELECT v.command, v.exit_code, v.started_at, v.finished_at,
                    d.request_id, d.response_authority, d.responded_at
@@ -385,7 +420,7 @@ class ManagedTasks:
               AND d.candidate_digest = v.digest AND d.workspace_token = v.workspace_token
               AND d.native_session_id = v.native_session_id AND d.candidate_base = v.candidate_base
         """, (attempt["id"], attempt["candidate_fingerprint"], attempt["candidate_workspace_token"],
-              attempt["session_id"], attempt["candidate_base"], json.dumps(_CHECK_ARGV))).fetchmany(2)
+              attempt["session_id"], attempt["candidate_base"], json.dumps(command))).fetchmany(2)
         return rows[0] if len(rows) == 1 else None
 
     def delivery_ready(self, attempt_id: str) -> bool:

@@ -6,6 +6,7 @@ from dataclasses import replace
 import math
 from uuid import uuid4
 
+from .codex_pilot import PilotWorker
 from .task_ledger import Claim, TaskLedger, TransitionError, matches_turn
 from .task_worktrees import WorkspaceError
 from .worker import (
@@ -36,6 +37,8 @@ class SerialDispatcher:
 
     async def run_until_idle(self) -> str:
         """Drain eligible work and report what stopped the loop."""
+        if isinstance(self.worker, PilotWorker):
+            return "worker_locked"
         while True:
             if self.ledger.active_attempt() is not None:
                 return "slot_held"
@@ -65,7 +68,10 @@ class SerialDispatcher:
         if not isinstance(self.worker, RecoverableWorker):
             return "worker_recovery_unsupported"
         identity = self.worker.capacity_identity
-        if identity.provider != "simulation":
+        if identity.provider != "simulation" and (
+            not isinstance(self.worker, PilotWorker)
+            or not self.worker.scheduled_for(self.ledger, self.capacity_group)
+        ):
             return "worker_locked"
         group = self.capacity_group
         while True:

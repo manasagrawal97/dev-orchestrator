@@ -142,16 +142,20 @@ class CodexWorker:
             profile.cleanup()
             raise
 
-    async def _initialize(self, *, expected_home: Path) -> None:
+    async def _initialize(
+        self, *, expected_home: Path, expected_version: str = _VERSION, windows: bool = False,
+    ) -> None:
         result = await self._transport.request("initialize", _INITIALIZE)
         agent = identifier(result.get("userAgent"))
         agent_version = re.match(r"[^/\s]+/([^\s]+)", agent)
-        if agent_version is None or agent_version[1] != _VERSION:
-            raise ProtocolError(f"Expected Codex App Server {_VERSION}")
+        if agent_version is None or agent_version[1] != expected_version:
+            raise ProtocolError(f"Expected Codex App Server {expected_version}")
         if Path(identifier(result.get("codexHome"))) != expected_home:
             raise ProtocolError("App Server reported an unexpected profile directory")
         identifier(result.get("platformFamily"))
-        identifier(result.get("platformOs"))
+        platform = identifier(result.get("platformOs"))
+        if windows and platform != "windows":
+            raise ProtocolError("Expected a native Windows App Server")
         await self._transport.notify("initialized")
 
     @property
@@ -199,14 +203,8 @@ class CodexWorker:
     ) -> NativeTurn:
         if not task.workspace.is_absolute() or not task.correlation_id or not task.instructions.strip():
             raise ValueError("A task requires an absolute workspace, correlation ID and instructions")
-        if previous is None:
-            reply = await self._transport.request(
-                "thread/start", {"cwd": str(task.workspace), "ephemeral": False},
-            )
-        else:
-            reply = await self._transport.request(
-                "thread/resume", {"threadId": previous.thread_id, "excludeTurns": True},
-            )
+        method = "thread/start" if previous is None else "thread/resume"
+        reply = await self._transport.request(method, self._thread_parameters(task, previous))
         thread = object_value(reply.get("thread"))
         session = session_identity(thread)
         if Path(identifier(thread.get("cwd"))) != task.workspace:
@@ -216,12 +214,21 @@ class CodexWorker:
         if object_value(thread.get("status")).get("type") != "idle":
             raise ProtocolError("The Codex thread must be idle before submitting a turn")
         await record_session(session)
+        await self._before_turn(task, session)
         reply = await self._transport.request("turn/start", {
             "threadId": session.thread_id,
             "clientUserMessageId": task.correlation_id,
             "input": [{"type": "text", "text": task.instructions, "text_elements": []}],
         })
         return NativeTurn(session, identifier(object_value(reply.get("turn")).get("id")))
+
+    def _thread_parameters(self, task: TaskRequest, previous: NativeSession | None) -> dict:
+        if previous is None:
+            return {"cwd": str(task.workspace), "ephemeral": False}
+        return {"threadId": previous.thread_id, "excludeTurns": True}
+
+    async def _before_turn(self, task: TaskRequest, session: NativeSession) -> None:
+        pass
 
     async def next_event(self, *, timeout: float | None = None) -> WorkerEvent:
         return worker_event(await self._transport.receive(timeout))
