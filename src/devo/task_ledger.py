@@ -1,7 +1,7 @@
 """Authoritative SQLite state and fenced transitions for new dispatcher work."""
 
 from collections.abc import Callable, Iterator, Mapping, Sequence
-from contextlib import closing, contextmanager
+from contextlib import closing, contextmanager, nullcontext
 from dataclasses import asdict, dataclass
 from datetime import datetime
 from graphlib import CycleError, TopologicalSorter
@@ -167,7 +167,7 @@ class TaskLedger:
             db.execute("INSERT INTO projects VALUES (?, ?, ?, ?)",
                        (project.id, workspace, project.capacity_group, self.now()))
 
-    def submit(self, tasks: Sequence[TaskSpec]) -> None:
+    def submit(self, tasks: Sequence[TaskSpec], *, transaction: sqlite3.Connection | None = None) -> None:
         if not 1 <= len(tasks) <= 20:
             raise ValueError("Submit between 1 and 20 tasks per batch")
         specifications = {task.id: task for task in tasks}
@@ -193,7 +193,9 @@ class TaskLedger:
         except CycleError as exc:
             raise ValueError("Task dependency cycle") from exc
 
-        with self._write() as db:
+        if transaction is not None and not transaction.in_transaction:
+            raise ValueError("Batch submission requires an active ledger transaction")
+        with (self._write() if transaction is None else nullcontext(transaction)) as db:
             current_ids = {row[0] for row in db.execute("SELECT id FROM tasks")}
             projects = {row[0] for row in db.execute("SELECT id FROM projects")}
             if current_ids.intersection(specifications):
@@ -211,7 +213,7 @@ class TaskLedger:
                     VALUES (?, ?, ?, ?, ?, ?, 'pending', ?, ?)
                 """, (task.id, task.project_id, task.objective, json.dumps(task.acceptance_criteria),
                       task.priority, task.approval_ref, now, now))
-                ManagedTasks.save_scope(db, task)
+                ManagedTasks.save_scope(db, task, allow_draft=transaction is not None)
                 self._history(db, task.id, None, "submitted", {"approval_ref": task.approval_ref})
             db.executemany("INSERT INTO dependencies VALUES (?, ?)",
                            ((task.id, dependency) for task in tasks for dependency in task.dependencies))
@@ -265,6 +267,7 @@ class TaskLedger:
     def claim_scheduled(
         self, owner: str, group: str, identity: CapacityIdentity, capacity: AccountCapacity | None,
         *, lease_seconds: float, metadata_error: str | None = None,
+        admit: Callable[[sqlite3.Connection], bool] | None = None,
     ) -> tuple[Claim | None, str]:
         _nonempty(owner, "Owner")
         _nonempty(group, "Capacity group")
@@ -277,6 +280,8 @@ class TaskLedger:
             self._expire(db, now)
             if db.execute("SELECT 1 FROM leases").fetchone():
                 return None, "slot_held"
+            if admit is not None and not admit(db):
+                return None, "paused"
             row = self._capacity_row(db, group, identity)
             if row and row["state"] is not None and row["blocker"]:
                 if row["next_check_at"] is None:
@@ -430,6 +435,13 @@ class TaskLedger:
                 decisions = db.execute("""
                     SELECT category, state, response FROM decisions WHERE attempt_id = ? ORDER BY rowid
                 """, (prior_id,)).fetchall()
+                correction = db.execute(
+                    "SELECT 1 FROM history WHERE attempt_id = ? AND kind = 'validation_correction_queued'", (prior_id,),
+                ).fetchone()
+                if correction:
+                    decisions = [item for item in decisions if not (
+                        item["category"] in ("validation", "review") and item["state"] == "rejected"
+                    )]
                 if not decisions or any(
                     item["category"] not in ("requirement", "implementation") or item["state"] != "answered"
                     for item in decisions

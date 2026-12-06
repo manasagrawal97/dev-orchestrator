@@ -214,10 +214,10 @@ class OperatorConsoleRecoveryRequest(BaseModel):
     confirm_recovery: bool = False
 
 
-def create_app(workspace_root: Path | None = None) -> FastAPI:
+def create_app(workspace_root: Path | None = None, *, lifespan=None) -> FastAPI:
     """Create the local Devo projection and guarded-control API without starting a server."""
     root = workspace_root or get_workspace_root()
-    api = FastAPI(title=APP_NAME, version="0.1.0")
+    api = FastAPI(title=APP_NAME, version="0.1.0", lifespan=lifespan)
     api.add_middleware(
         CORSMiddleware,
         allow_origins=list(LOCAL_FRONTEND_ORIGINS),

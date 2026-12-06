@@ -4,6 +4,7 @@ import asyncio
 from collections.abc import Awaitable, Callable
 from dataclasses import replace
 import math
+import sqlite3
 from uuid import uuid4
 
 from .codex_pilot import PilotWorker
@@ -63,6 +64,8 @@ class SerialDispatcher:
 
     async def run_scheduled(
         self, *, wait_until: Callable[[float], Awaitable[None]] | None = None,
+        admit: Callable[[sqlite3.Connection], bool] | None = None,
+        after_attempt: Callable[[Claim, str], Awaitable[None]] | None = None,
     ) -> str:
         """Run eligible work and sleep until the next persisted account check."""
         if not isinstance(self.worker, RecoverableWorker):
@@ -117,7 +120,7 @@ class SerialDispatcher:
             try:
                 claim, reason = self.ledger.claim_scheduled(
                     self.owner, group, identity, capacity, lease_seconds=self.lease_seconds,
-                    metadata_error=error,
+                    metadata_error=error, admit=admit,
                 )
             except TransitionError:
                 return "capacity_identity_mismatch"
@@ -126,6 +129,8 @@ class SerialDispatcher:
                     continue
                 return reason
             result = await self._execute(claim)
+            if after_attempt is not None:
+                await after_attempt(claim, result)
             if result in ("needs_reconciliation", "blocked", "claim_lost"):
                 return result
 

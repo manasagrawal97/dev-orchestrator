@@ -65,12 +65,12 @@ class ManagedTasks:
             return repo.primary
 
     @staticmethod
-    def save_scope(db: sqlite3.Connection, task) -> None:
+    def save_scope(db: sqlite3.Connection, task, *, allow_draft: bool = False) -> None:
         project = db.execute("SELECT 1 FROM fixture_projects WHERE project_id = ?", (task.project_id,)).fetchone()
         if project is None and not task.allowed_paths and task.validation_id is None:
             return
         pilot = PILOT_VALIDATIONS.get(task.id) if task.project_id == PILOT_PROJECT else None
-        if (project is None or task.approval_ref is None or not task.allowed_paths
+        if (project is None or (task.approval_ref is None and not allow_draft) or not task.allowed_paths
                 or (task.project_id == PILOT_PROJECT and (pilot is None or (
                     task.validation_id, task.allowed_paths) != (pilot[0], (pilot[1],))))
                 or (task.project_id != PILOT_PROJECT and task.validation_id != VALIDATION_ID)):

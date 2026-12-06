@@ -535,7 +535,7 @@ class PilotWorker(CodexWorker):
                 JOIN fixture_projects f ON f.project_id = t.project_id
                 WHERE t.project_id = ? AND f.token = ? AND a.capacity_group = ?
                   AND s.provider = ? AND s.thread_id = ? AND s.native_session_id = ?
-                  AND a.turn_id = ? AND a.phase = 'stopped'
+                  AND a.turn_id = ? AND a.phase IN ('stopped','reconciliation')
             """, (PILOT_PROJECT, self._binding.repository_token, PILOT_GROUP, turn.session.provider,
                   turn.session.thread_id, turn.session.session_id, turn.turn_id)).fetchone()
         if row is None:
@@ -704,4 +704,3 @@ def prepare_pilot(ledger, fixture_app: Path, *, approval_ref: str) -> str:
     ) for index, (name, objective, criteria, dependencies) in enumerate(objectives)))
     with closing(ledger._connect()) as db:
         return db.execute("SELECT token FROM fixture_projects WHERE project_id = ?", (PILOT_PROJECT,)).fetchone()[0]
-
