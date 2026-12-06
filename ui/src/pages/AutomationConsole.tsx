@@ -4,13 +4,15 @@ import './automation-console.css';
 
 type Project = { id: string; workspace: string; group_name: string; task_count: number; validated: number };
 type Task = { id: string; objective: string; criteria: string[]; dependent: number; display_status: string; reason: string | null; candidate_attempt_id: string | null; corrections: number | null };
-type BatchTask = { id: string; objective: string; criteria: string[]; dependencies: string[]; fixture: string };
-type Batch = { id: string; approval: string | null; fingerprint: string; policy: { tasks: BatchTask[]; paths: string[]; validation: string; correction_retries: number } };
-type Decision = { task_id: string; attempt_id: string; request_id: string | number; category: string; candidate_digest: string; workspace_token: string; payload: { question?: string; questions?: { text: string; options: { label: string; description: string }[] }[] } };
+type BatchTask = { id: string; objective: string; criteria: string[]; dependencies: string[]; fixture: string; paths?: string[]; validation?: string };
+type BatchPolicy = { tasks: BatchTask[]; paths?: string[]; validation: string; correction_retries: number; max_turns?: number };
+type Batch = { id: string; approval: string | null; fingerprint: string; policy: BatchPolicy };
+type Decision = { task_id: string; attempt_id: string; request_id: string | number; category: string; candidate_digest: string; workspace_token: string; payload: { question?: string; questions?: { text: string; options: { label: string; description: string; value?: string }[] }[] } };
 type Window = { used_percent: number; resets_at: string | null };
 type Capacity = { group_id: string; state: string; blocker: string | null; next_check_at: number | null };
 type Delivery = { task_id: string; attempt_id: string; commit_id: string | null; state: string; destination: string; integrated_tip: string | null; last_error: string | null };
 type State = { mode: string; selected: string | null; projects: Project[]; tasks: Task[]; batches: Batch[]; inbox: Decision[];
+  native_batch?: BatchPolicy | null; native_approval_bound?: boolean; native_turns_used?: number | null;
   running: boolean; active: string | null; runner: string; worker: { available?: boolean; account?: string; blockers?: string[]; included_confirmed?: boolean; windows?: { primary: Window | null; secondary: Window | null }[]; observed?: string };
   capacity: Capacity[]; deliveries: Delivery[]; activity: { task_id: string; kind: string; created_at: number; attempt_id: string | null }[];
   attempts: {id: string; task_id: string; phase: string; provider_outcome: string | null; turn_id: string | null; thread_id: string | null}[] };
@@ -117,6 +119,8 @@ export function AutomationConsole() {
   const quota = worker?.windows?.[0];
   const next = state?.capacity.find(x => x.group_id === activeProject?.group_name);
   const queueState = state?.running ? 'running' : 'paused';
+  const native = state?.native_batch;
+  const budgetSpent = native?.max_turns != null && (state?.native_turns_used ?? 0) >= native.max_turns;
 
   function submit(event: FormEvent) {
     event.preventDefault();
@@ -157,9 +161,12 @@ export function AutomationConsole() {
       <header className="op-heading"><div><div className="op-breadcrumb">Workspace <span>/</span> {activeProject?.id ?? 'Projects'}</div>
         <h1>{tab === 'Queue' ? 'Development queue' : tab === 'Decisions' ? 'Decision inbox' : tab === 'Delivery' ? 'Review & delivery' : 'Execution activity'}</h1>
         <p>{tab === 'Queue' ? 'Approve task scope and follow work from dispatch to validation.' : tab === 'Decisions' ? 'Answer a question on its original task, attempt and workspace.' : tab === 'Delivery' ? 'Inspect the exact candidate before approving fixture publication.' : 'Track attempts, delivery and recovery from the ledger.'}</p></div>
-        <div className="op-actions"><button className="op-secondary" disabled={loading || !state}
+        <div className="op-actions"><button className="op-secondary" disabled={loading || !state || (budgetSpent && !state.running)}
           onClick={() => void action(() => api('/queue', { running: !state?.running, confirm: true }), state?.running ? 'Future dispatches paused. An active turn can finish.' : 'Queue started.')}>{state?.running ? 'Pause queue' : 'Start queue'}</button>
-          <button className="op-primary" disabled={!activeProject || loading} onClick={() => setModal('tasks')}>＋ Add tasks</button></div></header>
+          {native
+            ? <button className="op-primary" disabled={loading || !!state?.batches.length}
+                onClick={() => void action(() => api('/native-batch', { confirm: true }), 'Exact native batch submitted for approval.')}>Submit prepared batch</button>
+            : <button className="op-primary" disabled={loading || activeProject?.group_name !== 'operator-fixture'} onClick={() => setModal('tasks')}>＋ Add tasks</button>}</div></header>
       {error ? <div className="op-message op-error" role="alert">{error}</div> : null}
       {notice ? <div className="op-message" role="status">{notice}</div> : null}
       <div className="op-grid">
@@ -175,7 +182,7 @@ export function AutomationConsole() {
                 <tbody>{state.tasks.map(task => <tr key={task.id}><td><button className="op-textbutton" onClick={() => setViewedTask(viewedTask === task.id ? null : task.id)}><span>{task.id.split('/').pop()}</span>{task.objective}</button></td>
                   <td><Status value={task.display_status} />{task.reason && <small className="op-reason">{readable(task.reason)}</small>}</td>
                   <td>{task.candidate_attempt_id ? <button className="op-link" disabled={loading} onClick={() => void openCandidate(task.candidate_attempt_id!)}>Inspect ↗</button> : '—'}</td></tr>)}</tbody></table></div>
-                : <div className="op-empty">{activeProject ? 'Add one task or submit a batch to begin.' : 'Register a disposable project to begin.'}
+                : <div className="op-empty">{native ? 'Submit the prepared native batch to begin.' : activeProject ? 'Add one task or submit a batch to begin.' : 'Register a disposable project to begin.'}
                   {!activeProject && <button className="op-primary" onClick={() => setModal('project')}>Register project</button>}</div>}
             </Card>
             {selected && <Card title={selected.objective}><div className="op-detail">
@@ -184,9 +191,14 @@ export function AutomationConsole() {
                 <button className="op-secondary" disabled={loading || !baseline} onClick={() => void action(() => api('/baseline/' + selected.id, { commit: baseline, confirm: true }), 'Verified baseline approved.')}>Approve base</button></div>}</div></Card>}
             {state?.batches.map(batch => <Card title={batch.approval ? 'Approved task scope' : 'Task scope awaiting approval'} key={batch.id}
               right={<Status value={batch.approval ? 'ready' : 'needs approval'} />}><div className="op-detail">
-              <p>{batch.policy.tasks.length} tasks · {batch.policy.paths.join(', ')} · {batch.policy.validation} · {batch.policy.correction_retries} correction retry</p>
+              <p>{batch.policy.tasks.length} tasks · {batch.policy.paths?.join(', ') ?? 'Bound file per task'} · {batch.policy.validation} · {batch.policy.correction_retries} correction retry</p>
               <code title={batch.fingerprint}>{short(batch.fingerprint)}</code>
-              {!batch.approval && <button className="op-primary" disabled={loading} onClick={() => void action(
+              {batch.policy.max_turns && <details><summary>Review native task scopes</summary>
+                {batch.policy.tasks.map(task => <div className="op-list" key={task.id}><span><strong>{task.id} {task.objective}</strong>
+                  <small>{task.paths?.join(', ')} · {task.validation} · Dependencies {task.dependencies.join(', ') || 'none'}</small></span></div>)}
+              </details>}
+              {!batch.approval && !state.native_approval_bound && batch.policy.max_turns && <p>Owner approval is required for this fingerprint.</p>}
+              {!batch.approval && <button className="op-primary" disabled={loading || (!!batch.policy.max_turns && !state.native_approval_bound)} onClick={() => void action(
                 () => api('/batches/' + batch.id + '/approve', { fingerprint: batch.fingerprint, confirm: true }), 'Exact batch scope approved.')}>Approve scope</button>}</div></Card>)}
           </>}
           {tab === 'Decisions' && <Card title="Open questions" right={<span className="op-count">{pending.length}</span>}>
@@ -195,7 +207,7 @@ export function AutomationConsole() {
               <strong>{d.task_id}</strong><p>{d.payload.questions?.map(q => q.text).join(' · ') ?? d.payload.question}</p>
               <small>Attempt {short(d.attempt_id)} · Workspace {short(d.workspace_token)}</small>
               <label htmlFor={key}>Scoped response</label><textarea id={key} rows={3} value={answers[key] ?? ''} onChange={e => setAnswers({ ...answers, [key]: e.target.value })} />
-              {d.payload.questions?.flatMap(q => q.options ?? []).map(option => <button key={option.label} className="op-secondary" type="button" onClick={() => setAnswers({ ...answers, [key]: option.label })}>{option.label}</button>)}
+              {d.payload.questions?.flatMap(q => q.options ?? []).map(option => <button key={option.label} className="op-secondary" type="button" onClick={() => setAnswers({ ...answers, [key]: option.value ?? option.label })}>{option.label}</button>)}
               <button className="op-primary" disabled={loading || !answers[key]?.trim()} onClick={() => void action(() =>
                 api('/answers', { attempt: d.attempt_id, request: d.request_id, workspace: d.workspace_token, digest: d.candidate_digest, answer: answers[key] }), 'Response recorded for the exact attempt.')}>Send response</button></div>; })}
           </Card>}
@@ -229,7 +241,7 @@ export function AutomationConsole() {
               {state?.attempts.map(a => <div className="op-list" key={a.id}><span><strong>{a.task_id} · {short(a.id)}</strong><small title={a.thread_id ?? ''}>Thread {short(a.thread_id)} · Turn {short(a.turn_id)}</small></span>
                 <Status value={a.phase} />
                 {a.phase === 'reconciliation' && <button className="op-secondary" disabled={loading} onClick={() => void action(() =>
-                  api('/recover/' + a.id, { confirm: true }), 'Native stop verified. Task remains blocked for review.')}>Verify stop</button>}</div>)}
+                  api('/recover/' + a.id, { confirm: true }), 'Native stop verified. See the queue for the recovered task status.')}>Verify stop</button>}</div>)}
               {!state?.attempts.length && <div className="op-empty">No attempts in this project.</div>}
             </Card>
             <Card title="Activity">{state?.activity.map((row, i) => <div className="op-list" key={i}><span><strong>{readable(row.kind)}</strong><small>{row.task_id}</small></span><small>{time(row.created_at)}</small></div>)}
@@ -244,6 +256,8 @@ export function AutomationConsole() {
               <div className="op-kv"><span>Queue</span><strong>{queueState}</strong><span>Runner</span><strong>{readable(state?.runner ?? 'connecting')}</strong>
                 <span>Active attempt</span><strong>{short(state?.active)}</strong><span>Parked questions</span><strong>{pending.length}</strong></div>
               <p>{state?.mode === 'codex' ? (worker?.included_confirmed ? 'Included capacity confirmed' : 'Funding or capacity unverified') : 'Fixture quota shown below'}</p>
+              {native?.max_turns && <small>Native dispatch budget {state?.native_turns_used ?? 0} of {native.max_turns}</small>}
+              {budgetSpent && <small className="op-reason">The approved dispatch budget is exhausted.</small>}
               {worker?.blockers?.map(blocker => <small className="op-reason" key={blocker}>{readable(blocker)}</small>)}
             </div>
           </Card>

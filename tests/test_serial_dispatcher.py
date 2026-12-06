@@ -518,3 +518,94 @@ def test_ledger_rejects_incorrect_native_ack_and_unrelated_release(tmp_path):
         ledger.finish(claim, event)
     assert ledger.active_attempt() == claim.attempt_id
     assert ledger.attempts()[0]["provider_outcome"] is None
+
+
+@pytest.mark.parametrize("ending", ["complete", "decision", "missing"])
+def test_long_event_stream_preserves_control_events_and_restart_fencing(tmp_path, ending):
+    ledger = make_ledger(tmp_path)
+    ledger.submit([spec("first", priority=10), spec("second")])
+
+    class LongStream(SimulatedWorker):
+        def _script(self, turn, scenario):
+            if len(self.started) != 1:
+                return super()._script(turn, scenario)
+            for index in range(350):
+                self._emit(turn, EventKind.PROGRESS if index % 30 == 0 else EventKind.UNKNOWN, text=f"progress {index}")
+            self._events.put_nowait(WorkerEvent(
+                EventKind.TERMINAL, turn.session.thread_id, "unrelated-turn",
+                outcome=TerminalOutcome(OutcomeStatus.COMPLETED),
+            ))
+            if ending == "complete":
+                self._terminal(turn, OutcomeStatus.COMPLETED)
+                self._terminal(turn, OutcomeStatus.COMPLETED)
+            elif ending == "decision":
+                super()._script(turn, Scenario.INPUT)
+
+    async def run():
+        first = LongStream()
+        other = SimulatedWorker()
+        try:
+            dispatcher = SerialDispatcher(ledger, first, operation_timeout=2 if ending == "missing" else 20)
+            result = await dispatcher.run_until_idle()
+            reopened = TaskLedger(ledger.database)
+            records = [r for r in reopened.history("first") if r["kind"] == "provider_terminal"]
+            if ending == "missing":
+                assert result == "needs_reconciliation" and reopened.active_attempt() is not None
+                assert await SerialDispatcher(reopened, other).run_until_idle() == "slot_held"
+                assert other.started == [] and len(first.started) == 1 and records == []
+            else:
+                assert result == "idle" and reopened.active_attempt() is None
+                assert len(records) == 1 and len(first.started) == 2
+                assert statuses(reopened)["first"] == ("candidate" if ending == "complete" else "waiting_decision")
+                assert len(reopened.decisions()) == (1 if ending == "decision" else 0)
+                assert await SerialDispatcher(reopened, other).run_until_idle() == "idle"
+                assert other.started == []
+        finally:
+            await first.close()
+            await other.close()
+
+    asyncio.run(run())
+
+@pytest.mark.parametrize("shutdown", ["failure", "ack_only", "terminal"])
+def test_native_timeout_interrupt_drains_only_authoritative_terminal(tmp_path, monkeypatch, shutdown):
+    from devo import serial_dispatcher as dispatcher_module
+
+    ledger = make_ledger(tmp_path)
+    ledger.submit([spec("first", priority=10), spec("second")])
+
+    class TimedNative(SimulatedWorker):
+        def _script(self, turn, scenario):
+            if len(self.started) > 1:
+                super()._script(turn, scenario)
+
+        async def interrupt(self, turn):
+            self.interrupts.append(turn.turn_id)
+            if shutdown == "failure":
+                raise RuntimeError("interrupt transport failed")
+            if shutdown == "terminal":
+                self._terminal(turn, OutcomeStatus.COMPLETED)
+
+    monkeypatch.setattr(dispatcher_module, "PilotWorker", TimedNative)
+
+    async def run():
+        worker = TimedNative()
+        restarted = SimulatedWorker()
+        try:
+            claim = one_claim(ledger, "timed-native")
+            result = await SerialDispatcher(ledger, worker, operation_timeout=2, lease_seconds=6)._execute(claim)
+            assert len(worker.interrupts) == 1
+            reopened = TaskLedger(ledger.database)
+            if shutdown == "terminal":
+                assert result == "candidate"
+                assert reopened.active_attempt() is None
+                assert await SerialDispatcher(reopened, restarted).run_until_idle() == "idle"
+                assert [label for label, _ in restarted.started] == ["second"]
+            else:
+                assert result == "needs_reconciliation" and reopened.active_attempt() is not None
+                assert await SerialDispatcher(reopened, restarted).run_until_idle() == "slot_held"
+                assert len(worker.started) == 1 and restarted.started == []
+        finally:
+            await worker.close()
+            await restarted.close()
+
+    asyncio.run(run())

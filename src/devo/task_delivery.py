@@ -6,6 +6,7 @@ import json
 from pathlib import Path
 from uuid import uuid4
 
+from . import mvp_batch as mvp
 from .fixture_delivery_git import FixtureGit, MAIN, OID, TASK_REF
 from .git_delivery import MAX_SECRET_SCAN_BYTES, _is_forbidden_path, secret_signal_types
 from .task_worktrees import WorkspaceError
@@ -298,7 +299,10 @@ class ManagedTaskDelivery:
             db.executemany("INSERT INTO dependency_baselines VALUES (?, ?, ?, ?)",
                            ((task_id, row["prerequisite_id"], row["id"], base) for row in prerequisites))
             db.execute("UPDATE fixture_scopes SET approved_base = ? WHERE task_id = ?", (base, task_id))
+            # The native enrollment and its correction policy retain the batch
+            # approval. The exact integration base and its approval are separate.
+            task_approval = task["approval_ref"] if task["project_id"] == mvp.PROJECT else approval_ref
             db.execute("UPDATE tasks SET approval_ref = ?, updated_at = ? WHERE id = ?",
-                       (approval_ref, self.ledger.now(), task_id))
+                       (task_approval, self.ledger.now(), task_id))
             self.ledger._history(db, task_id, None, "approved_integration_baseline",
                                  {"base": base, "approval_ref": approval_ref})

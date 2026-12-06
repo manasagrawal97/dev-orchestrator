@@ -172,11 +172,17 @@ class _JsonlConnection:
         stdout = self._process.stdout
         assert stdout is not None
         try:
+            frames = 0
             while frame := await stdout.readline():
                 if len(frame) > _MAX_FRAME or not frame.endswith(b"\n"):
                     raise ProtocolError("Oversized or incomplete App Server frame")
                 message = json.loads(frame.decode("utf-8"), parse_constant=_reject_constant)
                 self._dispatch(message)
+                frames += 1
+                if frames % 32 == 0:
+                    # Buffered reads may finish without yielding. Give the
+                    # bounded queue's consumer a chance to drain the burst.
+                    await asyncio.sleep(0)
             if self._closing:
                 self._fail(TransportClosed("App Server transport closed"))
             else:

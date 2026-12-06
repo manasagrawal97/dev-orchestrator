@@ -222,6 +222,8 @@ class SessionInspection:
     workspace: Path
     identity: CapacityIdentity
     state: SessionState
+    clean_terminal: OutcomeStatus | None = None
+    loaded_idle: bool = False
 
 
 class WorkerAuthenticationError(RuntimeError):

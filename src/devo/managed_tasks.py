@@ -11,6 +11,7 @@ import sys
 from typing import TYPE_CHECKING
 from uuid import uuid4
 
+from . import mvp_batch as mvp
 from .schemas import ValidationRunStatus
 from .task_worktrees import FixtureWorktrees, TaskWorkspace, WorkspaceError, fixture_path
 from .validation_runner import MAX_TERMINAL_OUTPUT_CHARS
@@ -42,6 +43,9 @@ def _validation_command(task_id, validation_id):
         return _CHECK_ARGV
     if task_id in PILOT_VALIDATIONS and validation_id == PILOT_VALIDATIONS[task_id][0]:
         return ("devo-pilot-fixed-validator", sha256(PILOT_VALIDATOR_SCRIPT.read_bytes()).hexdigest(), task_id)
+    spec = mvp.task_spec(task_id)
+    if spec and spec["validation"] == validation_id:
+        return ("devo-mvp-fixed-validator", sha256(mvp.VALIDATOR.read_bytes()).hexdigest(), spec["id"])
     raise ValueError("Unknown fixed fixture validation")
 
 
@@ -70,10 +74,15 @@ class ManagedTasks:
         if project is None and not task.allowed_paths and task.validation_id is None:
             return
         pilot = PILOT_VALIDATIONS.get(task.id) if task.project_id == PILOT_PROJECT else None
-        if (project is None or (task.approval_ref is None and not allow_draft) or not task.allowed_paths
-                or (task.project_id == PILOT_PROJECT and (pilot is None or (
-                    task.validation_id, task.allowed_paths) != (pilot[0], (pilot[1],))))
-                or (task.project_id != PILOT_PROJECT and task.validation_id != VALIDATION_ID)):
+        native = mvp.task_spec(task.id) if task.project_id == mvp.PROJECT else None
+        if task.project_id == PILOT_PROJECT:
+            scoped = pilot is not None and (task.validation_id, task.allowed_paths) == (pilot[0], (pilot[1],))
+        elif task.project_id == mvp.PROJECT:
+            scoped = native is not None and (task.validation_id, task.allowed_paths) == (
+                native["validation"], tuple(native["paths"]))
+        else:
+            scoped = task.validation_id == VALIDATION_ID
+        if project is None or (task.approval_ref is None and not allow_draft) or not task.allowed_paths or not scoped:
             raise ValueError("Fixture work requires exact path scope, registered validation, and approval evidence")
         paths = tuple(fixture_path(name) for name in task.allowed_paths)
         if len(set(paths)) != len(paths):
@@ -202,6 +211,21 @@ class ManagedTasks:
         """, (attempt["id"], json.dumps(f"operator:{uuid4().hex}"), json.dumps({"question": question}),
               self.ledger.now(), category, row["token"], attempt["session_id"], digest, row["base"]))
 
+    @staticmethod
+    def _mvp_order_choice(db, attempt, workspace_token):
+        answers = db.execute("""
+            WITH RECURSIVE prior(id) AS (
+                SELECT previous_attempt_id FROM attempts WHERE id=?
+                UNION
+                SELECT a.previous_attempt_id FROM attempts a JOIN prior ON prior.id=a.id
+            )
+            SELECT d.response FROM decisions d JOIN prior ON prior.id=d.attempt_id
+            WHERE d.native_session_id=? AND d.workspace_token=? AND d.state='answered'
+              AND d.category IN ('requirement','implementation')
+              AND json_type(d.payload,'$.questions')='array'
+        """, (attempt["id"], attempt["session_id"], workspace_token)).fetchall()
+        return mvp.ORDER_CHOICES.get(answers[0][0].strip()) if len(answers) == 1 else None
+
     def on_terminal(self, db, attempt, status, reason):
         row = self._binding(db, attempt["task_id"])
         if row is None:
@@ -213,6 +237,10 @@ class ManagedTasks:
             self.ledger._history(db, attempt["task_id"], attempt["id"], "workspace_rejected",
                                  {"reason": str(exc)[:400]})
             return "blocked", "workspace_drift"
+        if status == "candidate" and attempt["task_id"] == mvp.ORDER_TASK and not self._mvp_order_choice(
+                db, attempt, row["token"]):
+            self._save_evidence(db, attempt["task_id"], "blocked", evidence)
+            return "blocked", "required_native_design_answer_missing"
         if status == "candidate" and not evidence.changed:
             self._save_evidence(db, attempt["task_id"], "blocked", evidence)
             return "blocked", "missing_candidate_changes"
@@ -237,8 +265,17 @@ class ManagedTasks:
                 JOIN task_workspaces w ON w.token = d.workspace_token
                 ORDER BY d.created_at, d.rowid
             """)
-            return [dict(row) | {"request_id": json.loads(row["request_id"]), "payload": json.loads(row["payload"])}
-                    for row in rows]
+            decisions = []
+            for row in rows:
+                payload = json.loads(row["payload"])
+                if row["task_id"] == mvp.ORDER_TASK and row["category"] in ("requirement", "implementation"):
+                    for question in payload.get("questions", []):
+                        for option in question.get("options", []):
+                            value = option["label"].removesuffix(" (Recommended)")
+                            if value in mvp.ORDER_CHOICES:
+                                option["value"] = value
+                decisions.append(dict(row) | {"request_id": json.loads(row["request_id"]), "payload": payload})
+            return decisions
 
     def respond(
         self, *, task_id: str, attempt_id: str, request_id: int | str, session: NativeSession,
@@ -265,6 +302,11 @@ class ManagedTasks:
             ):
                 raise ValueError("Decision is stale or its task, session, or workspace does not match")
             category = decision["category"]
+            if (task_id == mvp.ORDER_TASK and category in ("requirement", "implementation")
+                    and isinstance(json.loads(decision["payload"]).get("questions"), list) and not reject):
+                response = response.strip()
+                if response not in mvp.ORDER_CHOICES:
+                    raise ValueError("Choose Due date first or Priority first")
             if category in ("security", "approval") and not reject:
                 raise ValueError("Fixture permission requests can only be rejected")
             if category in ("requirement", "implementation", "approval", "security"):
@@ -290,16 +332,14 @@ class ManagedTasks:
                 ledger._task_state(db, task_id, "waiting_decision", "decision_answered")
 
     def validate(self, attempt_id: str, command_id: str, *, timeout: float = 5) -> str:
-        registered = (command_id == VALIDATION_ID
-                      or any(command_id == entry[0] for entry in PILOT_VALIDATIONS.values()))
-        if not registered or not 0 < timeout <= 30:
+        if not 0 < timeout <= 30:
             raise ValueError("Use a registered fixture validation and a bounded timeout")
         ledger = self.ledger
         with ledger._write() as db:
             attempt = self._candidate(db, attempt_id)
             row = self._binding(db, attempt["task_id"])
             if row["validation_id"] != command_id:
-                raise ValueError("Command is outside the approved task scope")
+                raise ValueError("Command is outside the registered task validation scope")
             evidence = self._evidence(row)
             if evidence.digest != attempt["candidate_fingerprint"]:
                 raise WorkspaceError("Candidate changed before validation")
@@ -310,6 +350,11 @@ class ManagedTasks:
                 raise ValueError("The confined pilot validator has not been bound")
             if run_pilot is not None:
                 run_pilot.authorize(row["repository_token"])
+            order_choice = None
+            if attempt["task_id"] == mvp.ORDER_TASK:
+                order_choice = self._mvp_order_choice(db, attempt, row["token"])
+                if order_choice is None:
+                    raise ValueError("The exact native design answer is required for validation")
             db.execute("""
                 INSERT INTO task_validations (attempt_id, digest, command, status, started_at,
                                               workspace_token, native_session_id, candidate_base)
@@ -324,7 +369,8 @@ class ManagedTasks:
                     input=evidence.validation_input or b"", timeout=timeout,
                 )
             else:
-                completed = run_pilot.run(attempt["task_id"], command[1], evidence, timeout=timeout)
+                options = {"order_choice": order_choice} if order_choice else {}
+                completed = run_pilot.run(attempt["task_id"], command[1], evidence, timeout=timeout, **options)
             code = completed.returncode
             stdout = completed.stdout.decode("utf-8", errors="replace")
             stderr = completed.stderr.decode("utf-8", errors="replace")

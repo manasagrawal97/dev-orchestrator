@@ -4,6 +4,8 @@
 
 Double-click **Start-Devo.bat** in the checkout, then open http://127.0.0.1:8765/console. The first launch uses Python 3.11 or later on PATH to create a dedicated `.venv`, installs Devo there, installs the locked Node dependencies and builds the React bundle. Later launches reuse that setup. Changes to the Python dependency declaration or UI build inputs refresh the relevant setup automatically.
 
+If that ledger already has a healthy runner with the same settings, Start-Devo opens its existing dashboard and skips setup. Use -NoBrowser when you only need the URL from a terminal.
+
 Keep the console window open while the runner works. Closing all browser tabs leaves the runner running. Press Ctrl+C in the console window to stop it. The database defaults to the Devo Operator folder under LOCALAPPDATA. The same data directory restores projects, queue controls, decisions, attempts and publication receipts after restart.
 
 To choose a different local data directory or port from PowerShell, run:
@@ -18,7 +20,7 @@ Register a project to provision a local primary checkout, managed task worktrees
 
 Start or pause future claims. An active turn may finish after pausing. Open Decisions to respond to a parked task. The response is bound to its attempt, workspace and digest. Independent tasks remain eligible. Open Delivery, inspect candidate bytes and select each exact passing candidate before consolidated approval. The trusted runner creates and verifies the individual task refs. Operator integration remains separate. A task with dependencies needs an exact already-integrated fixture baseline approved through the task details panel. The Activity tab shows attempts and any reconciliation hold.
 
-The fixed-validation correction allowance is zero or one. A recorded failed check can trigger the one approved correction in the same native workspace. An uncertain turn or validation stays blocked. The recovery control releases a held native lease only after the adapter proves the exact turn stopped. The console uses the original scheduler's bounded natural-reset rechecks.
+The fixed-validation correction allowance is zero or one. A recorded failed check can trigger the one approved correction in the same native workspace. An uncertain turn or validation stays blocked. After a native deadline, Devo attempts a bounded interruption while the exact turn still owns the lease. The acknowledgement alone leaves the lease held. With the queue paused, Verify stop can recover a clean native completion into normal validation when the exact scope and workspace still match. An unloaded interrupted turn requires stronger stop evidence. The console uses the original scheduler's bounded natural-reset rechecks.
 
 ## Dedicated Plus worker
 

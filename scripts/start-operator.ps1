@@ -5,7 +5,8 @@ param(
     [int]$Port = 8765,
     [string]$PilotSettings,
     [switch]$EnablePilot,
-    [switch]$Bootstrap
+    [switch]$Bootstrap,
+    [switch]$NoBrowser
 )
 $ErrorActionPreference = 'Stop'
 Import-Module (Join-Path $PSHOME 'Modules\Microsoft.PowerShell.Utility')
@@ -41,7 +42,86 @@ function Get-AssetFingerprint ($paths) {
     }
 }
 
+function Get-AbsoluteLauncherPath ([string]$path) {
+    if ($path) {
+        $absolute = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($path)
+        return [IO.Path]::GetFullPath($absolute).TrimEnd([char[]]'\/')
+    }
+}
+
+function Get-RunnerOption ([string]$line, [string]$name) {
+    # The launcher writes each token as a Windows-quoted argument. Existing
+    # runners launched directly can also have unquoted flag names and paths.
+    $pattern = '(?:^|\s)"?--' + [regex]::Escape($name) + '"?\s+(?:"([^"]+)"|(\S+))'
+    $match = [regex]::Match($line, $pattern)
+    if ($match.Success) { return $match.Groups[1].Value + $match.Groups[2].Value }
+}
+
+function Get-LedgerRunner {
+    $processes = Get-CimInstance Win32_Process -Filter "Name = 'python.exe' OR Name = 'pythonw.exe'" -ErrorAction Stop
+    foreach ($process in $processes) {
+        $line = $process.CommandLine
+        if ($line -notmatch '(?:^|\s)"?-m"?\s+"?devo\.operator_runner"?(?=\s|$)') { continue }
+        $directory = Get-RunnerOption $line 'data'
+        if (!$directory -or ![IO.Path]::IsPathRooted($directory) -or
+            (Get-AbsoluteLauncherPath $directory) -ne $Data) { continue }
+
+        $settings = Get-RunnerOption $line 'pilot-settings'
+        if ([bool]$settings -ne [bool]$PilotSettings) { continue }
+        $enabled = $line -match '(?:^|\s)"?--enable-pilot"?(?=\s|$)'
+        $portValue = Get-RunnerOption $line 'port'
+        $ownerPort = if ($portValue) { [int]$portValue } else { 8765 }
+        $listening = Get-NetTCPConnection -State Listen -LocalAddress '127.0.0.1' -LocalPort $ownerPort -ErrorAction SilentlyContinue |
+            Where-Object OwningProcess -EQ $process.ProcessId
+        $sameSettings = !$settings -or
+            ([IO.Path]::IsPathRooted($settings) -and (Get-AbsoluteLauncherPath $settings) -eq $PilotSettings)
+        [pscustomobject]@{
+            PID = $process.ProcessId
+            Port = $ownerPort
+            Listening = [bool]$listening
+            Compatible = $sameSettings -and ($enabled -eq [bool]$EnablePilot)
+        }
+    }
+}
+
+function Use-LedgerRunner {
+    $owners = @(Get-LedgerRunner)
+    if (!$owners) { return $false }
+    $expectedMode = if ($PilotSettings) { 'codex' } else { 'fixture' }
+    $deadline = [DateTime]::UtcNow.AddSeconds(7)
+    do {
+        $listening = $owners | Where-Object Listening | Select-Object -First 1
+        if ($listening) {
+            if (!$listening.Compatible) {
+                throw "Devo PID $($listening.PID) owns this ledger with different worker settings. Its dashboard is http://127.0.0.1:$($listening.Port)/console."
+            }
+            $base = "http://127.0.0.1:$($listening.Port)"
+            try {
+                $state = Invoke-RestMethod -Uri "$base/api/automation/state" -TimeoutSec 2 -MaximumRedirection 0
+                $page = Invoke-WebRequest -Uri "$base/console" -UseBasicParsing -TimeoutSec 2 -MaximumRedirection 0
+                $healthy = $page.StatusCode -eq 200 -and $state.mode -eq $expectedMode -and
+                    $null -ne $state.running
+            } catch {
+                $healthy = $false
+            }
+            if ($healthy) {
+                Write-Host "Existing Devo runner PID $($listening.PID) at $base/console"
+                if (!$NoBrowser) { Start-Process "$base/console" }
+                return $true
+            }
+        }
+        Start-Sleep -Milliseconds 300
+        $owners = @(Get-LedgerRunner)
+        if (!$owners) { return $false }
+    } while ([DateTime]::UtcNow -lt $deadline)
+    throw "Devo PID $($owners[0].PID) is using this ledger but the dashboard is not responding. The runner and ledger were left open."
+}
+
 if ($Bootstrap) {
+    $Data = Get-AbsoluteLauncherPath $Data
+    $PilotSettings = Get-AbsoluteLauncherPath $PilotSettings
+    if (Use-LedgerRunner) { return }
+
     $venv = Join-Path $source '.venv'
     $venvPython = Join-Path $venv 'Scripts\python.exe'
     $pythonStamp = Join-Path $venv 'devo-pyproject.sha256'

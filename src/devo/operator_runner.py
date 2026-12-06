@@ -14,6 +14,7 @@ import uvicorn
 
 from .api import create_app
 from . import codex_pilot as pilot
+from . import mvp_batch as mvp
 from .operator_console import OperatorConsole, router
 from .task_ledger import TaskLedger
 
@@ -56,6 +57,9 @@ def application(ledger: TaskLedger, *, assets: Path | None = None,
                     worker = await pilot.PilotWorker.connect(binding, ledger)
                     console.native = worker
                     if enable_pilot:
+                        scope = worker.mvp_scope()
+                        if scope is not None and not worker.mvp_approved(scope):
+                            raise ValueError("Owner approval must match the exact prepared native batch")
                         blockers = set((await worker.readiness()).execution_blockers)
                         if blockers != {pilot.ExecutionBlocker.MILESTONE_LOCK}:
                             raise ValueError("Live execution requires matching runtime, rule, repository, and containment evidence")
@@ -103,7 +107,7 @@ def main():
     parser.add_argument("--assets", type=Path, default=Path("ui/dist"))
     parser.add_argument("--port", type=int, default=8765)
     parser.add_argument("--pilot-settings", type=Path, help="Owner-side settings for an existing enrolled pilot ledger")
-    parser.add_argument("--enable-pilot", action="store_true", help="Open the scoped P01–P03 gate for this process")
+    parser.add_argument("--enable-pilot", action="store_true", help="Open only the verified and owner-approved native enrollment")
     args = parser.parse_args()
     data = args.data.resolve()
     data.mkdir(parents=True, exist_ok=True)
@@ -114,7 +118,8 @@ def main():
             evidence["results"] = frozenset(evidence["results"])
             evidence = pilot.ContainmentEvidence(**evidence)
         binding = pilot.PilotBinding(Path(raw["executable"]), Path(raw["profile_home"]),
-                                     raw["repository_token"], raw["account_scope"], evidence)
+                                     raw["repository_token"], raw["account_scope"], evidence,
+                                     raw.get("project_id", pilot.PILOT_PROJECT), raw.get("approved_scope"))
         # The existing ledger and its canonical fixture root must travel together.
         if not (data / "pilot.sqlite3").is_file():
             parser.error("Pilot settings require the existing pilot.sqlite3 in its enrolled fixture root")

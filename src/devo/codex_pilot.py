@@ -11,12 +11,13 @@ import stat
 import sys
 from typing import Final
 
+from . import mvp_batch as mvp
 from .codex_adapter import CodexWorker, _ACCOUNT_READ, _INITIALIZE, _METADATA_METHODS, _QUOTA_READ
 from .codex_events import account_capacity, identifier, object_value, quota_bucket, session_identity
 from .codex_stdio import _JsonlConnection, ProtocolError
 from .managed_tasks import PILOT_PROJECT, PILOT_VALIDATIONS
 from .worker import (
-    AccountState, CapacityIdentity, EventKind, ExecutionBlocked, ExecutionBlocker, InputRequest, NativeTurn,
+    AccountState, CapacityIdentity, EventKind, ExecutionBlocked, ExecutionBlocker, InputRequest, NativeTurn, OutcomeStatus,
     SessionInspection, SessionState, WorkerAuthenticationError, WorkerReadiness,
 )
 
@@ -185,11 +186,16 @@ class PilotBinding:
     repository_token: str
     account_scope: str
     containment: ContainmentEvidence | None = None
+    project_id: str = PILOT_PROJECT
+    approved_scope: str | None = None
 
     def __post_init__(self) -> None:
         if (not self.profile_home.is_absolute() or self.profile_home.resolve() != self.profile_home
                 or not _HEX.fullmatch(self.account_scope)
-                or not re.fullmatch(r"[0-9a-f]{32}", self.repository_token)):
+                or not re.fullmatch(r"[0-9a-f]{32}", self.repository_token)
+                or self.project_id not in (PILOT_PROJECT, mvp.PROJECT)
+                or (self.approved_scope is not None and (
+                    self.project_id != mvp.PROJECT or not _HEX.fullmatch(self.approved_scope)))):
             raise ValueError("Pilot requires an exact profile, fixture repository and hashed account scope")
 
 
@@ -384,7 +390,7 @@ class PilotWorker(CodexWorker):
             project = db.execute("""
                 SELECT f.root, f.token, f.base, p.workspace, p.capacity_group
                 FROM fixture_projects f JOIN projects p ON p.id = f.project_id WHERE f.project_id = ?
-            """, (PILOT_PROJECT,)).fetchone()
+            """, (binding.project_id,)).fetchone()
         if (project is None or project["token"] != binding.repository_token
                 or Path(project["root"]) != ledger.managed.worktrees.root or project["capacity_group"] != PILOT_GROUP):
             raise ValueError("Pilot project and repository do not match the enrolled fixture")
@@ -393,6 +399,7 @@ class PilotWorker(CodexWorker):
             raise ValueError("Pilot primary checkout or trusted ledger path is invalid")
         self._filesystem = _sandbox_filesystem(binding, ledger)
         self._policy = _sandbox_options(binding, ledger)
+        self._rules_digest = None
         super().__init__(_PilotTransport(connection, containment_matches=False))
         self._inspected: NativeTurn | None = None
         self._runtime_verified = False
@@ -438,7 +445,22 @@ class PilotWorker(CodexWorker):
             return False
         with closing(ledger._connect()) as db:
             ids = db.execute("SELECT id FROM projects WHERE capacity_group = ?", (group,)).fetchall()
-        return [row["id"] for row in ids] == [PILOT_PROJECT]
+        return [row["id"] for row in ids] == [self._binding.project_id]
+
+    def mvp_scope(self):
+        if self._binding.project_id != mvp.PROJECT:
+            return None
+        return mvp.plan(self._repo.token, self._repo.base)
+
+    def mvp_approved(self, scope: dict) -> bool:
+        expected = self.mvp_scope()
+        return expected is not None and expected == scope and self._binding.approved_scope == mvp.fingerprint(scope)
+
+    def dispatched_count(self, db) -> int:
+        return db.execute("""
+            SELECT COUNT(*) FROM attempts a JOIN tasks t ON t.id = a.task_id
+            WHERE t.project_id = ? AND a.capacity_group = ? AND a.intent_at IS NOT NULL
+        """, (self._binding.project_id, PILOT_GROUP)).fetchone()[0]
 
     async def verify_runtime(self, workspace: Path | None = None) -> None:
         self._runtime_verified = False
@@ -465,6 +487,7 @@ class PilotWorker(CodexWorker):
                 or (await self._transport.request("windowsSandbox/readiness")).get("status") != "ready"):
             raise ProtocolError("Strict MXC, the pinned offline profile and non-escalation must all be effective")
         rules = _review_rule_files(reply.get("layers"))
+        self._rules_digest = rules
         evidence = self._binding.containment
         if evidence is not None:
             self._transport._containment_matches = evidence.matches(self._policy, self._binding.repository_token, rules)
@@ -500,21 +523,23 @@ class PilotWorker(CodexWorker):
             SELECT a.* FROM attempts a JOIN tasks t ON t.id = a.task_id JOIN leases l ON l.attempt_id = a.id
             WHERE a.id = ? AND t.project_id = ? AND a.capacity_group = ?
               AND a.phase = 'dispatching' AND l.expires_at > ?
-        """, (task.correlation_id, PILOT_PROJECT, PILOT_GROUP, ledger.now())).fetchone()
+        """, (task.correlation_id, self._binding.project_id, PILOT_GROUP, ledger.now())).fetchone()
         if attempt is None or Path(attempt["workspace"]) != task.workspace:
             raise ProtocolError("Pilot dispatch lacks a current lease for this workspace")
-        dispatched, = db.execute("""
-            SELECT COUNT(*) FROM attempts a JOIN tasks t ON t.id = a.task_id
-            WHERE t.project_id = ? AND a.capacity_group = ? AND a.intent_at IS NOT NULL
-        """, (PILOT_PROJECT, PILOT_GROUP)).fetchone()
-        if dispatched > MAX_PILOT_TURNS:
-            raise ProtocolError("The four-dispatch pilot budget has been exhausted")
+        is_mvp = self._binding.project_id == mvp.PROJECT
+        if self.dispatched_count(db) > (mvp.MAX_TURNS if is_mvp else MAX_PILOT_TURNS):
+            message = ("The approved native dispatch budget has been exhausted" if is_mvp
+                       else "The four-dispatch pilot budget has been exhausted")
+            raise ProtocolError(message)
         workspace = ledger.managed._binding(db, attempt["task_id"])
-        if (workspace["repository_token"] != self._binding.repository_token
-                or attempt["task_id"] not in PILOT_VALIDATIONS
-                or workspace["validation_id"] != PILOT_VALIDATIONS[attempt["task_id"]][0]
-                or json.loads(workspace["paths"]) != [PILOT_VALIDATIONS[attempt["task_id"]][1]]):
+        if workspace is None or workspace["repository_token"] != self._binding.repository_token:
             raise ProtocolError("Pilot task or workspace enrollment does not match")
+        if is_mvp:
+            self._require_mvp_task(db, attempt, workspace)
+        else:
+            expected = PILOT_VALIDATIONS.get(attempt["task_id"])
+            if expected is None or (workspace["validation_id"], json.loads(workspace["paths"])) != (expected[0], [expected[1]]):
+                raise ProtocolError("Pilot task or workspace enrollment does not match")
         ledger._require_scheduled_scope(db, attempt)
         prior = db.execute("SELECT session_id, turn_id FROM attempts WHERE id = ? AND phase = 'stopped'",
                            (attempt["previous_attempt_id"],)).fetchone()
@@ -523,6 +548,24 @@ class PilotWorker(CodexWorker):
         if prior is None or prior["turn_id"] is None:
             raise ProtocolError("The previous attempt has no verified stop")
         return NativeTurn(ledger._native_session(db, prior["session_id"]), prior["turn_id"])
+
+    def _require_mvp_task(self, db, attempt, workspace) -> None:
+        spec = mvp.task_spec(attempt["task_id"])
+        record = db.execute("""
+            SELECT t.objective,t.criteria,t.priority,t.approval_ref,b.approval,b.fingerprint,b.policy
+            FROM tasks t JOIN operator_tasks ot ON t.id=ot.task_id JOIN operator_batches b ON b.id=ot.batch
+            WHERE t.id=? AND b.project=?
+        """, (attempt["task_id"], mvp.PROJECT)).fetchone()
+        deps = [r[0] for r in db.execute("SELECT prerequisite_id FROM dependencies WHERE task_id=?", (attempt["task_id"],))]
+        if (spec is None or record is None or not self.mvp_approved(json.loads(record["policy"]))
+                or record["fingerprint"] != self._binding.approved_scope
+                or record["approval"] != "operator-batch:" + record["fingerprint"]
+                or record["approval"] != attempt["approval_ref"] or record["approval"] != record["approval_ref"]
+                or record["objective"] != spec["objective"] or json.loads(record["criteria"]) != spec["criteria"]
+                or record["priority"] != spec["priority"]
+                or sorted(deps) != sorted(f"{mvp.PROJECT}/{dep}" for dep in spec["dependencies"])
+                or workspace["validation_id"] != spec["validation"] or json.loads(workspace["paths"]) != spec["paths"]):
+            raise ProtocolError("Task no longer matches the owner-approved disposable batch")
 
     async def inspect_session(self, turn):
         self._inspected = None
@@ -536,7 +579,7 @@ class PilotWorker(CodexWorker):
                 WHERE t.project_id = ? AND f.token = ? AND a.capacity_group = ?
                   AND s.provider = ? AND s.thread_id = ? AND s.native_session_id = ?
                   AND a.turn_id = ? AND a.phase IN ('stopped','reconciliation')
-            """, (PILOT_PROJECT, self._binding.repository_token, PILOT_GROUP, turn.session.provider,
+            """, (self._binding.project_id, self._binding.repository_token, PILOT_GROUP, turn.session.provider,
                   turn.session.thread_id, turn.session.session_id, turn.turn_id)).fetchone()
         if row is None:
             return None
@@ -556,7 +599,9 @@ class PilotWorker(CodexWorker):
         else:
             self._inspected = None
             status = SessionState.ACTIVE if state == "active" else SessionState.UNKNOWN
-        return SessionInspection(turn, workspace, self.capacity_identity, status)
+        terminal = (OutcomeStatus(last["status"])
+                    if status is SessionState.STOPPED and "error" in last and last["error"] is None else None)
+        return SessionInspection(turn, workspace, self.capacity_identity, status, terminal, state == "idle")
 
     async def start(self, task, *, record_session):
         self._transport.require_execution()
@@ -594,7 +639,7 @@ class PilotWorker(CodexWorker):
                 JOIN provider_sessions s ON s.id = a.session_id JOIN leases l ON l.attempt_id = a.id
                 WHERE t.project_id = ? AND a.capacity_group = ? AND a.phase = 'running' AND l.expires_at > ?
                   AND s.provider = ? AND s.thread_id = ? AND s.native_session_id = ? AND a.turn_id = ?
-            """, (PILOT_PROJECT, PILOT_GROUP, ledger.now(), turn.session.provider, turn.session.thread_id,
+            """, (self._binding.project_id, PILOT_GROUP, ledger.now(), turn.session.provider, turn.session.thread_id,
                   turn.session.session_id, turn.turn_id)).fetchone()
         if row is None:
             raise ProtocolError("Only the current owned native pilot turn can be interrupted")
@@ -628,7 +673,7 @@ class _PilotValidator:
         if not worker._runtime_verified or repository_token != worker._binding.repository_token:
             raise ProtocolError("Validator requires the verified pilot repository")
 
-    def run(self, task, expected_sha256, evidence, *, timeout):
+    def run(self, task, expected_sha256, evidence, *, timeout, order_choice=None):
         from subprocess import DEVNULL, run
         from tempfile import TemporaryDirectory
         from .managed_tasks import PILOT_VALIDATOR_SCRIPT
@@ -636,7 +681,11 @@ class _PilotValidator:
 
         worker = self.worker
         verify_portable_binary(worker._binding.executable)
-        harness = PILOT_VALIDATOR_SCRIPT.read_bytes()
+        spec = mvp.task_spec(task)
+        uses_mvp = worker._binding.project_id == mvp.PROJECT
+        if uses_mvp != (spec is not None):
+            raise ValueError("Validator task is outside the enrolled application")
+        harness = (mvp.VALIDATOR if spec else PILOT_VALIDATOR_SCRIPT).read_bytes()
         if sha256(harness).hexdigest() != expected_sha256:
             raise ValueError("Fixed validator changed after the command was recorded")
         worktrees = worker._ledger.managed.worktrees
@@ -659,6 +708,11 @@ class _PilotValidator:
                           str(worker._binding.profile_home): "deny", str(worker._ledger.database): "deny",
                           str(worker._repo.common.parent): "deny"}
             paths = ", ".join(f"{json.dumps(path)}={json.dumps(mode)}" for path, mode in filesystem.items())
+            scratch = root / "data"
+            if spec:
+                scratch.mkdir()
+                filesystem[str(scratch)] = "write"
+                paths = ", ".join(f"{json.dumps(path)}={json.dumps(mode)}" for path, mode in filesystem.items())
             profile = ('permissions.devo-pilot-validator={filesystem={' + paths
                        + ', ":workspace_roots"={"."="read"}}, network={enabled=false}}')
             env = worktrees.fixture_env()
@@ -666,11 +720,18 @@ class _PilotValidator:
                 if name in os.environ:
                     env[name] = os.environ[name]
             env["CODEX_HOME"] = str(empty_home)
-            return run((str(worker._binding.executable), "-c", "windows.sandbox=mxc", "-c", profile,
-                        "sandbox", "--include-managed-config", "--permission-profile", "devo-pilot-validator",
-                        "--cd", str(workspace), "--", str(interpreter), "-I", "-B", str(program), task, str(workspace)),
-                       cwd=workspace, env=env, stdin=DEVNULL,
-                       capture_output=True, timeout=timeout)
+            if spec:
+                env["TEMP"] = env["TMP"] = str(scratch)
+            validation_args = (spec["id"], str(workspace), str(scratch)) if spec else (task, str(workspace))
+            if order_choice:
+                validation_args += ("--order-choice", order_choice)
+            result = run((str(worker._binding.executable), "-c", "windows.sandbox=mxc", "-c", profile,
+                          "sandbox", "--include-managed-config", "--permission-profile", "devo-pilot-validator",
+                          "--cd", str(workspace), "--", str(interpreter), "-I", "-B", str(program), *validation_args),
+                         cwd=workspace, env=env, stdin=DEVNULL, capture_output=True, timeout=timeout)
+            if spec and result.returncode == 0 and ("PASS " + spec["id"]).encode() not in result.stdout.splitlines():
+                raise ValueError("The fixed validation command did not complete")
+            return result
 
 
 def prepare_pilot(ledger, fixture_app: Path, *, approval_ref: str) -> str:

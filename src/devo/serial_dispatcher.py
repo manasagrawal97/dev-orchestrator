@@ -20,7 +20,7 @@ from .worker import (
 class SerialDispatcher:
     def __init__(
         self, ledger: TaskLedger, worker: Worker, *, capacity_group: str = "simulated",
-        operation_timeout: float = 20, lease_seconds: float = 60, max_events: int = 256,
+        operation_timeout: float = 20, lease_seconds: float = 60, max_events: int = 8192,
     ) -> None:
         if (
             not math.isfinite(operation_timeout) or not math.isfinite(lease_seconds)
@@ -152,7 +152,12 @@ class SerialDispatcher:
         instructions = f"Task {claim.task_id}\n{claim.objective}\n\nAcceptance criteria\n{criteria}"
         if claim.answers:
             instructions += "\n\nScoped operator answers\n" + "\n".join(claim.answers)
+        if isinstance(self.worker, PilotWorker) and claim.task_id in {
+            "devo-personal-tasks/M18", "devo-personal-tasks/M19", "devo-personal-tasks/M20",
+        }:
+            instructions += "\n\nMake the smallest in-scope change. Use targeted checks and summarize briefly."
         task = TaskRequest(claim.attempt_id, claim.workspace, instructions)
+        acknowledged = None
         try:
             async with asyncio.timeout(self.operation_timeout):
                 if claim.previous is None:
@@ -168,21 +173,38 @@ class SerialDispatcher:
                     self.ledger.record_resume_inspection(claim, inspection)
                     turn = await self.worker.resume(task, claim.previous.session, record_session=record_session)
                 self.ledger.acknowledge_turn(claim, turn)
+                acknowledged = turn
                 return await self._observe_turn(claim, turn)
         except asyncio.CancelledError:
             self.ledger.mark_uncertain(claim, "dispatcher_cancelled")
             raise
         except TimeoutError:
+            if isinstance(self.worker, PilotWorker) and acknowledged is not None:
+                # The original lease and turn still own the slot. An interrupt
+                # acknowledgement alone never releases it.
+                grace = min(20, (self.lease_seconds - self.operation_timeout) / 2)
+                try:
+                    async with asyncio.timeout(grace):
+                        await self.worker.interrupt(acknowledged)
+                        return await self._observe_turn(claim, acknowledged, interrupt_sent=True)
+                except asyncio.CancelledError:
+                    self.ledger.mark_uncertain(claim, "dispatcher_cancelled_during_interrupt")
+                    raise
+                except Exception:
+                    pass
             reason = "worker_timeout"
         except Exception as exc:
             reason = f"worker_or_protocol_error:{type(exc).__name__}"
         self.ledger.mark_uncertain(claim, reason)
         return "needs_reconciliation"
 
-    async def _observe_turn(self, claim: Claim, turn: NativeTurn) -> str:
-        interrupt_sent = False
+    async def _observe_turn(self, claim: Claim, turn: NativeTurn, *, interrupt_sent: bool = False) -> str:
         failure = None
-        for _ in range(self.max_events):
+        loop = asyncio.get_running_loop()
+        next_progress = 0.0
+        for index in range(self.max_events):
+            if index and index % 32 == 0:
+                await asyncio.sleep(0)
             event = await self.worker.next_event(timeout=self.operation_timeout)
             if not matches_turn(turn, event) or event.kind is EventKind.UNKNOWN:
                 continue
@@ -204,6 +226,13 @@ class SerialDispatcher:
                 ):
                     event = replace(event, outcome=TerminalOutcome(outcome.status, failure))
                 return self.ledger.finish(claim, event)
+            elif event.kind is EventKind.PROGRESS and isinstance(self.worker, PilotWorker):
+                # Progress deltas can dominate a long native turn. Keep the
+                # activity feed bounded while persisting every control event.
+                now = loop.time()
+                if now >= next_progress:
+                    self.ledger.observe(claim, event)
+                    next_progress = now + 0.5
             else:
                 self.ledger.observe(claim, event)
         self.ledger.mark_uncertain(claim, "event_budget_exhausted")
