@@ -65,6 +65,8 @@ class SerialDispatcher:
     async def run_scheduled(
         self, *, wait_until: Callable[[float], Awaitable[None]] | None = None,
         admit: Callable[[sqlite3.Connection], bool] | None = None,
+        admit_task: Callable[[sqlite3.Connection, sqlite3.Row], bool] | None = None,
+        project: str | None = None,
         after_attempt: Callable[[Claim, str], Awaitable[None]] | None = None,
     ) -> str:
         """Run eligible work and sleep until the next persisted account check."""
@@ -120,7 +122,7 @@ class SerialDispatcher:
             try:
                 claim, reason = self.ledger.claim_scheduled(
                     self.owner, group, identity, capacity, lease_seconds=self.lease_seconds,
-                    metadata_error=error, admit=admit,
+                    metadata_error=error, admit=admit, admit_task=admit_task, project=project,
                 )
             except TransitionError:
                 return "capacity_identity_mismatch"
@@ -141,6 +143,15 @@ class SerialDispatcher:
                 if prepared is None:
                     return "workspace_blocked"
                 claim = prepared
+            if isinstance(self.worker, PilotWorker) and getattr(self.worker, "_release", False):
+                from .native_review import job, workspace as review_workspace
+                with self.ledger._write() as db:
+                    review = job(db, claim.task_id)
+                    if review is not None:
+                        self.ledger._owned(db, claim, "claimed")
+                        path = review_workspace(self.ledger, db, review)
+                        db.execute("UPDATE attempts SET workspace=? WHERE id=?", (str(path), claim.attempt_id))
+                        claim = replace(claim, workspace=path)
             self.ledger.begin_dispatch(claim)
         except (TransitionError, WorkspaceError):
             return "claim_lost"
@@ -225,6 +236,8 @@ class SerialDispatcher:
                     and outcome.failure is None and outcome.status in (OutcomeStatus.FAILED, OutcomeStatus.INTERRUPTED)
                 ):
                     event = replace(event, outcome=TerminalOutcome(outcome.status, failure))
+                if isinstance(self.worker, PilotWorker) and getattr(self.worker, "_release", False):
+                    return self.ledger.finish(claim, event, review_text=self.worker.review_text(turn))
                 return self.ledger.finish(claim, event)
             elif event.kind is EventKind.PROGRESS and isinstance(self.worker, PilotWorker):
                 # Progress deltas can dominate a long native turn. Keep the

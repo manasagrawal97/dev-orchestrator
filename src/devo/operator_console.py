@@ -8,6 +8,7 @@ import json
 import logging
 from pathlib import Path
 import sqlite3
+import subprocess
 from typing import Literal
 from uuid import uuid4
 
@@ -16,15 +17,19 @@ from pydantic import BaseModel, ConfigDict, Field, StringConstraints
 from typing import Annotated
 
 from .codex_pilot import PILOT_GROUP, PilotWorker
+from .codex_stdio import TransportError
 from .delivery import run_managed_delivery_request
 from . import mvp_batch as mvp
 from .mvp_batch import fingerprint
-from .managed_tasks import VALIDATION_ID
+from .managed_tasks import AUTONOMOUS_VALIDATION_ID, VALIDATION_ID
+from .operator_policy import AutomationPolicy, EnrollmentInput, enrollment_preview
+from .native_enrollment import RELEASE_REVIEW, RELEASE_VALIDATION, REVIEW_AUTHORITY, activate, enrollment, prepare_scope
+from . import native_review
 from .serial_dispatcher import SerialDispatcher
 from .simulated_worker import Scenario, SimulatedWorker
 from .task_delivery import ManagedTaskDelivery
 from .task_ledger import TaskLedger, TaskSpec, TransitionError
-from .task_worktrees import WorkspaceError
+from .task_worktrees import WorkspaceError, fixture_path
 from .worker import AccountCapacity, AccountState, CapacityIdentity, EventKind, NativeSession, NativeTurn, QuotaBucket
 from .worker import OutcomeStatus, QuotaWindow, SessionInspection, SessionState
 
@@ -44,6 +49,7 @@ class Body(BaseModel):
 class ProjectInput(Body):
     id: ProjectKey
     confirm: Literal[True]
+    mode: Literal["manual", "assisted", "autonomous"] = "assisted"
 
 
 class TaskInput(Body):
@@ -52,12 +58,20 @@ class TaskInput(Body):
     criteria: list[Line] = Field(min_length=1, max_length=12)
     dependencies: list[TaskKey] = Field(default_factory=list, max_length=20)
     fixture: Literal["success", "ask", "correction"] = "success"
+    paths: list[Line] | None = Field(default=None, min_length=1, max_length=40)
 
 
 class BatchInput(Body):
     project: ProjectKey
     tasks: list[TaskInput] = Field(min_length=1, max_length=20)
     correction_retries: Literal[0, 1] = 0
+    max_intents: int | None = Field(default=None, ge=1, le=80)
+
+
+class EnrollmentApproval(Body):
+    scope: EnrollmentInput
+    fingerprint: Digest
+    confirm: Literal[True]
 
 
 class Approval(Body):
@@ -66,6 +80,7 @@ class Approval(Body):
 
 
 class QueueInput(Body):
+    project: ProjectKey | None = None
     running: bool
     confirm: Literal[True]
 
@@ -115,25 +130,34 @@ class FixtureWorker(SimulatedWorker):
     def _outcome(self, task):
         with closing(self.ledger._connect()) as db:
             r = db.execute("""
-                SELECT ot.scenario, a.previous_attempt_id
-                FROM attempts a JOIN operator_tasks ot ON ot.task_id = a.task_id WHERE a.id = ?
+                SELECT ot.scenario, a.previous_attempt_id, f.paths
+                FROM attempts a JOIN operator_tasks ot ON ot.task_id = a.task_id
+                JOIN fixture_scopes f ON f.task_id=a.task_id WHERE a.id = ?
             """, (task.correlation_id,)).fetchone()
         if r is None:
             raise WorkspaceError("Fixture attempt does not have operator scope")
-        return r["scenario"], r["previous_attempt_id"] is not None
+        return r["scenario"], r["previous_attempt_id"] is not None, json.loads(r["paths"])[0]
 
     def _write_result(self, task, outcome):
-        scenario, resumed = outcome
+        scenario, resumed, name = outcome
         if scenario != "ask" or resumed:
-            self.ledger.managed.worktrees.fixture_file(task.workspace, "result.txt").write_text(
-                "INCOMPLETE\n" if scenario == "correction" and not resumed else "READY\n",
-                encoding="utf-8",
-            )
+            file = task.workspace / fixture_path(name)
+            trees = self.ledger.managed.worktrees
+            trees._inside(task.workspace)
+            if file.exists() or file.is_symlink():
+                trees.fixture_file(task.workspace, name)
+                mode = "w"
+            else:
+                if file.parent != task.workspace or task.workspace.parent.name != "tasks":
+                    raise WorkspaceError("Fixture result must be inside its managed workspace")
+                mode = "x"
+            with file.open(mode, encoding="utf-8", newline="\n") as result:
+                result.write("INCOMPLETE\n" if scenario == "correction" and not resumed else "READY\n")
 
     async def start(self, task, *, record_session):
         key = task.instructions.split("\n", 1)[0].removeprefix("Task ")
         outcome = self._outcome(task)
-        self.scenarios[key] = Scenario.INPUT if outcome == ("ask", False) else Scenario.SUCCESS
+        self.scenarios[key] = Scenario.INPUT if outcome[:2] == ("ask", False) else Scenario.SUCCESS
         turn = await super().start(task, record_session=record_session)
         self._write_result(task, outcome)
         return turn
@@ -173,9 +197,13 @@ class OperatorConsole:
         self.delivery = ManagedTaskDelivery(ledger)
         self.last_result = "idle"
         self.monitor = {}
+        self.recovery = None
+        self._next_recovery = 0.0
         with ledger._write() as db:
             db.execute("CREATE TABLE IF NOT EXISTS operator_state (id INTEGER PRIMARY KEY CHECK(id=1), running INTEGER NOT NULL)")
-            db.execute("INSERT OR IGNORE INTO operator_state VALUES (1,0)")
+            db.execute("INSERT OR IGNORE INTO operator_state (id,running) VALUES (1,0)")
+            if "project" not in {col["name"] for col in db.execute("PRAGMA table_info(operator_state)")}:
+                db.execute("ALTER TABLE operator_state ADD COLUMN project TEXT REFERENCES projects(id)")
             db.execute("""CREATE TABLE IF NOT EXISTS operator_batches (
                 id TEXT PRIMARY KEY, project TEXT NOT NULL REFERENCES projects(id),
                 fingerprint TEXT NOT NULL, policy TEXT NOT NULL, approval TEXT
@@ -185,27 +213,77 @@ class OperatorConsole:
                 scenario TEXT NOT NULL, corrections INTEGER NOT NULL DEFAULT 0
             )""")
 
-    def admitted(self, db: sqlite3.Connection) -> bool:
+        self.policy = AutomationPolicy(self)
+
+    def admitted(self, db: sqlite3.Connection, *, project=None) -> bool:
+        release = self.native.release_scope() if self.native else None
+        if release and self.native.dispatched_count(db) >= release["max_turns"]:
+            return False
         if self.native and self.native.mvp_scope() is not None:
             if self.native.dispatched_count(db) >= mvp.MAX_TURNS:
                 return False
-        return bool(db.execute("SELECT running FROM operator_state WHERE id=1").fetchone()[0])
+        state = db.execute("SELECT running,project FROM operator_state WHERE id=1").fetchone()
+        return bool(state["running"] and (project is None or state["project"] == project))
 
     def register(self, body: ProjectInput):
         if body.id == mvp.PROJECT:
             raise ValueError("Use the exact owner-prepared native enrollment for this project")
         path = self.ledger.managed.register_project(body.id, {"result.txt": "INITIAL\n"}, group=FIXTURE_GROUP)
         self.delivery.provision_fixture_remote(body.id)
-        return {"id": body.id, "workspace": str(path), "paths": ["result.txt"], "validation": VALIDATION_ID}
+        self.policy.register(body.id, body.mode)
+        return {"id": body.id, "workspace": str(path), "mode": body.mode, "validation": VALIDATION_ID}
 
     def submit(self, body: BatchInput):
         project = body.project
         with self.ledger._write() as db:
             row = self.delivery._project(db, project)
+            registered = enrollment(db, project)
+            if registered is not None:
+                plan = json.loads(registered["policy"])
+                if db.execute("SELECT 1 FROM operator_batches WHERE project=?", (project,)).fetchone():
+                    raise ValueError("This native enrollment already has its exact batch")
+                if (fingerprint(plan) != registered["fingerprint"] or body.max_intents is None
+                        or body.max_intents > plan["max_intents"] or len(body.tasks) > plan["max_tasks"]
+                        or body.correction_retries > plan["correction_retries"]
+                        or (plan["mode"] == "manual" and body.correction_retries)
+                        or body.max_intents < len(body.tasks) * (2 if plan["mode"] == "autonomous" else 1)):
+                    raise ValueError("Native batch exceeds the owner-enrolled task, review or correction budget")
+                tasks = []
+                for task in body.tasks:
+                    if (task.fixture != "success" or not task.paths or not set(task.paths) <= set(plan["paths"])
+                            or len(set(task.paths)) != len(task.paths)):
+                        raise ValueError("Every native task needs exact enrolled file boundaries")
+                    tasks.append(task.model_dump() | {"validation": RELEASE_VALIDATION})
+                scope = {"project": project, "mode": plan["mode"], "tasks": tasks,
+                         "enrollment": registered["fingerprint"], "max_turns": body.max_intents,
+                         "repository": row["repository_token"], "base": row["repository_base"],
+                         "validation": RELEASE_VALIDATION, "correction_retries": body.correction_retries,
+                         "reviewer": RELEASE_REVIEW if plan["mode"] == "autonomous" else "operator"}
+                return self._submit_scope(db, scope)
+            if any(task.paths is not None for task in body.tasks) or body.max_intents is not None:
+                raise ValueError("Fixture tasks use their fixed reviewed boundaries")
             if db.execute("SELECT capacity_group FROM projects WHERE id=?", (project,)).fetchone()[0] != FIXTURE_GROUP:
                 raise ValueError("Console task intake requires a registered disposable fixture")
-            scope = body.model_dump() | {"paths": ["result.txt"], "validation": VALIDATION_ID,
+            scope = body.model_dump(exclude_none=True) | {"paths": ["result.txt"], "validation": VALIDATION_ID,
                                         "repository": row["repository_token"], "base": row["repository_base"]}
+            mode = self.policy.mode(db, project)
+            scope["mode"] = mode
+            if mode == "manual" and body.correction_retries:
+                raise ValueError("Manual mode does not authorize automatic corrections")
+            if mode == "autonomous":
+                scope["reviewer"] = "deterministic-fixture"
+                # Each task can have one implementation, one decision resumption, its approved
+                # correction and one independent review. A budget counts recorded intents only.
+                scope["max_intents"] = sum(2 + (t["fixture"] == "ask") + body.correction_retries for t in scope["tasks"])
+                if len({t["id"].lower() for t in scope["tasks"]}) != len(scope["tasks"]):
+                    raise ValueError("Autonomous task IDs must be unique without regard to case")
+                existing = {row[0].lower() for row in db.execute("SELECT id FROM tasks WHERE project_id=?", (project,))}
+                if existing & {f"{project}/{t['id'].lower()}" for t in scope["tasks"]}:
+                    raise ValueError("A task ID already exists in this project")
+                for task in scope["tasks"]:
+                    task["paths"] = [f"result-{task['id']}.txt"]
+                    task["validation"] = AUTONOMOUS_VALIDATION_ID
+                scope["validation"] = AUTONOMOUS_VALIDATION_ID
             return self._submit_scope(db, scope)
 
     def submit_native(self, body: ReconcileInput):
@@ -243,8 +321,12 @@ class OperatorConsole:
             if row is None or row["fingerprint"] != body.fingerprint:
                 raise ValueError("Batch scope changed")
             scope = json.loads(row["policy"])
+            if enrollment(db, row["project"]) is not None and (self.native is None or not self.native.release_approved(scope)):
+                raise ValueError("Owner settings must authorize this exact native batch fingerprint")
             if row["project"] == mvp.PROJECT and (self.native is None or not self.native.mvp_approved(scope)):
                 raise ValueError("The owner approval for this exact native batch is missing")
+            if self.policy.mode(db, row["project"]) != scope.get("mode", "assisted"):
+                raise ValueError("Project automation mode differs from the approved batch")
             if row["approval"]:
                 return
             repository, _ = self.delivery._target(db, row["project"])
@@ -273,7 +355,17 @@ class OperatorConsole:
 
     def queue(self, body: QueueInput):
         with self.ledger._write() as db:
-            db.execute("UPDATE operator_state SET running=? WHERE id=1", (body.running,))
+            projects = [row[0] for row in db.execute("SELECT project_id FROM fixture_projects")]
+            project = body.project if body.project is not None else projects[0] if len(projects) == 1 else None
+            if project is not None and project not in projects:
+                raise ValueError("Select an enrolled project")
+            if body.running and enrollment(db, project) is not None:
+                policy = self.native.release_scope() if self.native and self.native._release else None
+                if (policy is None or policy["project"] != project or not self.native.release_approved(policy)
+                        or not db.execute("SELECT 1 FROM operator_batches WHERE project=? AND approval=?",
+                                          (project, "operator-batch:" + fingerprint(policy))).fetchone()):
+                    raise ValueError("Approve the exact native batch before starting its queue")
+            db.execute("UPDATE operator_state SET running=?,project=? WHERE id=1", (body.running, project))
 
     def answer(self, body: Answer):
         match = next((row for row in self.ledger.managed.inbox()
@@ -313,12 +405,25 @@ class OperatorConsole:
                     "scope": json.loads(scope["paths"]), "changed": evidence.changed, "base": a["candidate_base"],
                     "diff": "".join(diff), "validation": [dict(row) for row in rows]}
 
-    def publish(self, body: ReviewInput):
+    def publish(self, body: ReviewInput, *, authority=OPERATOR):
         if len({record.attempt for record in body.candidates}) != len(body.candidates):
             raise ValueError("Duplicate candidates")
         decisions = self.ledger.managed.inbox()
         reviews = []
         for record in body.candidates:
+            with closing(self.ledger._connect()) as db:
+                row = db.execute("SELECT a.task_id,t.project_id FROM attempts a JOIN tasks t ON t.id=a.task_id WHERE a.id=?",
+                                 (record.attempt,)).fetchone()
+                if row and enrollment(db, row["project_id"]) is not None and self.policy.mode(db, row["project_id"]) == "autonomous":
+                    from .native_enrollment import batch_authority
+                    if self.native is None or not self.native._release:
+                        raise ValueError("Native autonomous publication requires the owner-bound trusted runner")
+                    batch_authority(self.ledger, db, row["task_id"], approved=self.native._binding.approved_scope)
+                    review = db.execute("SELECT * FROM native_reviews WHERE producer_attempt=? AND verdict='accept'",
+                                        (record.attempt,)).fetchone()
+                    if authority != REVIEW_AUTHORITY or review is None or review["review_attempt"] is None:
+                        raise ValueError("Autonomous publication requires independent native review on this candidate")
+                    native_review.seal(self.ledger, db, review)
             match = next((d for d in decisions if d["attempt_id"] == record.attempt and d["category"] == "review"), None)
             candidate = self.candidate(record.attempt)
             if (match is None or match["candidate_digest"] != record.digest or candidate["digest"] != record.digest
@@ -332,9 +437,9 @@ class OperatorConsole:
                 if match["state"] == "pending":
                     self.ledger.managed.respond(task_id=match["task_id"], attempt_id=match["attempt_id"],
                         request_id=match["request_id"], session=NativeSession(match["provider"], match["thread_id"], match["session"]),
-                        workspace_token=match["workspace_token"], authority=OPERATOR, response="approve")
+                        workspace_token=match["workspace_token"], authority=authority, response="approve")
                 ref = self.delivery.destination(match["attempt_id"])
-                request = self.delivery.authorize(match["attempt_id"], ref, authority=OPERATOR)
+                request = self.delivery.authorize(match["attempt_id"], ref, authority=authority)
                 row = run_managed_delivery_request(self.ledger, request, confirm_runner_delivery=True)
                 results.append({key: row[key] for key in ("task_id", "state", "commit_id", "destination", "last_error")})
             except (ValueError, WorkspaceError, TransitionError) as error:
@@ -342,6 +447,9 @@ class OperatorConsole:
         return results
 
     def approve_baseline(self, task, body: BaselineInput):
+        with closing(self.ledger._connect()) as db:
+            if self.policy.mode_for_task(db, task) == "autonomous":
+                raise ValueError("Autonomous baselines require the authorized integration receipt")
         self.delivery.approve_baseline(task, body.commit, approval_ref="operator-baseline:" + uuid4().hex)
 
     def correction(self, task_id, attempt_id, *, owner_edit_exception=None):
@@ -423,16 +531,27 @@ class OperatorConsole:
         if not self.correction(task_id, attempt_id, owner_edit_exception=(digest, authority, inspection)):
             raise ValueError("M09 is missing exact failed validation or pending review evidence")
 
-    async def validate_candidate(self, task_id, attempt_id):
+    async def validate_candidate(self, task_id, attempt_id, *, manual=False):
         with closing(self.ledger._connect()) as db:
             scope = self.ledger.managed._binding(db, task_id)
+            mode = self.policy.mode_for_task(db, task_id)
+            if manual != (mode == "manual"):
+                raise ValueError("Validation request does not match the project automation mode")
         status = await asyncio.to_thread(self.ledger.managed.validate, attempt_id, scope["validation_id"], timeout=20)
-        if status == "failed":
+        if status == "failed" and not manual:
             self.correction(task_id, attempt_id)
+        return status
 
     async def after_attempt(self, claim, result):
         if result == "candidate":
-            await self.validate_candidate(claim.task_id, claim.attempt_id)
+            with closing(self.ledger._connect()) as db:
+                mode = self.policy.mode_for_task(db, claim.task_id)
+            if mode != "manual":
+                await self.validate_candidate(claim.task_id, claim.attempt_id)
+                if mode == "autonomous" and not self.native:
+                    await asyncio.to_thread(self.policy.advance)
+        if self.native and self.native._release:
+            await asyncio.to_thread(self.policy.advance_native)
 
     async def resume_validation(self, group):
         """Recover work with no validation intent. A running receipt requires operator review."""
@@ -444,7 +563,8 @@ class OperatorConsole:
                 LEFT JOIN task_validations v ON v.attempt_id=a.id AND v.digest=w.digest
                 LEFT JOIN operator_tasks ot ON ot.task_id=t.id
                 LEFT JOIN operator_batches b ON b.id=ot.batch
-                WHERE p.capacity_group=? AND t.status='candidate' AND a.phase='stopped'
+                WHERE p.capacity_group=? AND COALESCE(json_extract(b.policy,'$.mode'),'assisted') <> 'manual'
+                   AND t.status='candidate' AND a.phase='stopped'
                    AND (v.attempt_id IS NULL OR (v.status='failed' AND b.approval=t.approval_ref AND ot.corrections <
                           json_extract(b.policy,'$.correction_retries')))
                 ORDER BY t.ordinal LIMIT 1
@@ -456,7 +576,7 @@ class OperatorConsole:
         else:
             await self.validate_candidate(work["id"], work["candidate_attempt_id"])
 
-    async def recover(self, attempt):
+    async def recover(self, attempt, *, automatic=False):
         if self.native is None:
             raise ValueError("A verified native stopped-turn receipt is required")
         with closing(self.ledger._connect()) as db:
@@ -472,7 +592,9 @@ class OperatorConsole:
             raise ValueError("The prior turn cannot be proved stopped")
         evidence_ref = f"native:{native.thread_id}:{row['turn_id']}"
         if inspection.clean_terminal is OutcomeStatus.COMPLETED:
-            return self._recover_completed(attempt, inspection, evidence_ref)
+            return self._recover_completed(attempt, inspection, evidence_ref, automatic=automatic)
+        if automatic:
+            raise ValueError("The native turn lacks a clean completion. Review its stop evidence.")
         if not inspection.loaded_idle:
             raise ValueError("Unloaded turn history alone cannot prove interruption or shutdown")
         self.ledger.confirm_stopped(attempt, evidence_ref=evidence_ref)
@@ -480,7 +602,7 @@ class OperatorConsole:
             self.ledger._task_state(db, row["task_id"], "blocked", "verified_stop_requires_review")
         return "blocked"
 
-    def _recover_completed(self, attempt, inspection, evidence_ref):
+    def _recover_completed(self, attempt, inspection, evidence_ref, *, automatic=False):
         ledger = self.ledger
         with ledger._write() as db:
             row = db.execute("""SELECT a.* FROM attempts a JOIN leases l ON l.attempt_id=a.id
@@ -488,9 +610,21 @@ class OperatorConsole:
             if (row is None or row["fatal_error_seen"] or row["provider_outcome"] != "unknown"
                     or inspection.turn != NativeTurn(ledger._native_session(db, row["session_id"]), row["turn_id"])
                     or inspection.workspace != Path(row["workspace"])
-                    or db.execute("SELECT running FROM operator_state WHERE id=1").fetchone()[0]
+                    or (not automatic and db.execute("SELECT running FROM operator_state WHERE id=1").fetchone()[0])
                     or db.execute("SELECT 1 FROM decisions WHERE attempt_id=?", (attempt,)).fetchone()):
                 raise ValueError("Pause the queue and prove the exact held completion without pending decisions")
+            review = native_review.job(db, row["task_id"])
+            if review is not None:
+                if not self.native._release or inspection.workspace != native_review.workspace(ledger, db, review):
+                    raise ValueError("Held review workspace changed")
+                docket, producer = native_review.seal(ledger, db, review)
+                from .native_enrollment import batch_authority
+                batch_authority(ledger, db, producer["task_id"], approved=self.native._binding.approved_scope)
+                response = self.native.review_text(inspection.turn)
+                if response is None or native_review.parse(response, review["fingerprint"], docket) is None:
+                    raise ValueError("The native review transcript is incomplete or its verdict cannot be verified")
+                status, reason = native_review.finish(ledger, db, row, review, response)
+                return self._record_recovered(db, row, status, reason, evidence_ref, automatic)
             scope = ledger.managed._binding(db, row["task_id"])
             if scope is None or scope["lifecycle"] != "reconciliation" or scope["path"] != row["workspace"]:
                 raise ValueError("Held task workspace changed")
@@ -505,18 +639,41 @@ class OperatorConsole:
             """, (row["task_id"],)).fetchone()
             if enrolled is None or ledger._scope_digest(enrolled) != row["scope_digest"]:
                 raise ValueError("Held task differs from the exact dispatch scope")
-            self.native._require_mvp_task(db, row, scope)
+            if self.native._release:
+                from .native_enrollment import batch_authority
+                batch_authority(ledger, db, row["task_id"], approved=self.native._binding.approved_scope)
+            else:
+                self.native._require_mvp_task(db, row, scope)
             if scope["approved_base"]:
                 self.delivery.verify_baseline(db, row["task_id"], scope["approved_base"])
             status, reason = ledger.managed.on_terminal(db, row, "candidate", None)
             if status != "candidate":
                 raise ValueError("Verified completion did not produce an in-scope candidate")
-            db.execute("UPDATE attempts SET provider_outcome='completed' WHERE id=?", (attempt,))
-            ledger._phase(db, attempt, "stopped")
-            ledger._task_state(db, row["task_id"], status, reason)
-            ledger._history(db, row["task_id"], attempt, "provider_terminal_reconciled", {"evidence_ref": evidence_ref})
-            db.execute("DELETE FROM leases WHERE attempt_id=?", (attempt,))
-            return status
+            return self._record_recovered(db, row, status, reason, evidence_ref, automatic)
+
+    def _record_recovered(self, db, row, status, reason, evidence_ref, automatic):
+        ledger = self.ledger
+        attempt = row["id"]
+        db.execute("UPDATE attempts SET provider_outcome='completed' WHERE id=?", (attempt,))
+        ledger._phase(db, attempt, "stopped")
+        ledger._task_state(db, row["task_id"], status, reason)
+        ledger._history(db, row["task_id"], attempt, "provider_terminal_reconciled",
+                        {"evidence_ref": evidence_ref, "automatic": automatic})
+        db.execute("DELETE FROM leases WHERE attempt_id=?", (attempt,))
+        return status
+
+    async def reconcile_automatically(self, attempt):
+        if not self.native or self.native._transport.execution_blockers:
+            return
+        with closing(self.ledger._connect()) as db:
+            held = db.execute("SELECT 1 FROM attempts WHERE id=? AND phase='reconciliation'", (attempt,)).fetchone()
+        if not held:
+            return
+        try:
+            await self.recover(attempt, automatic=True)
+            self.recovery = None
+        except (ValueError, WorkspaceError, TransitionError, OSError, TimeoutError, TransportError):
+            self.recovery = "Previous turn needs verified stop evidence. Open Activity to inspect and reconcile it."
 
     async def loop(self):
         worker = self.native or self.fixture
@@ -533,16 +690,30 @@ class OperatorConsole:
                                     "included_confirmed": cap.ordinary_usage_allowed is True,
                                     "windows": [asdict(b) for b in cap.buckets], "observed": cap.observed_at}
                     observed = self.ledger.now()
+                if active and self.ledger.now() >= self._next_recovery:
+                    self._next_recovery = self.ledger.now() + 15
+                    await self.reconcile_automatically(active)
+                    active = await asyncio.to_thread(self.ledger.active_attempt)
                 if active is None and not (self.native and self.native._transport.execution_blockers):
+                    self.recovery = None
                     await self.resume_validation(group)
                 async def wait_until(when):
                     await asyncio.sleep(min(2.0, max(0.0, when - self.ledger.now())))
                 with closing(self.ledger._connect()) as db:
                     running = self.admitted(db)
+                    control = db.execute("SELECT running,project FROM operator_state WHERE id=1").fetchone()
+                    project = control["project"]
+                if control["running"] and active is None and (not self.native or self.native._release):
+                    dispatch = self.policy.advance_native if self.native else self.policy.advance
+                    await asyncio.to_thread(dispatch)
+                    with closing(self.ledger._connect()) as db:
+                        running = self.admitted(db)
                 if running:
                     self.last_result = "dispatching"
-                    self.last_result = await dispatcher.run_scheduled(wait_until=wait_until, admit=self.admitted,
-                                                                       after_attempt=self.after_attempt)
+                    self.last_result = await dispatcher.run_scheduled(wait_until=wait_until,
+                                                                       admit=lambda db: self.admitted(db, project=project),
+                                                                       after_attempt=self.after_attempt,
+                                                                       admit_task=self.policy.admit_task, project=project)
                 else:
                     self.last_result = "paused"
             except asyncio.CancelledError:
@@ -561,10 +732,14 @@ class OperatorConsole:
         with closing(self.ledger._connect()) as db, db:
             db.execute("BEGIN")
             projects = [dict(r) for r in db.execute("""SELECT p.id,p.workspace,p.capacity_group AS group_name,
-                      SUM(CASE WHEN t.id IS NOT NULL THEN 1 ELSE 0 END) AS task_count,
+                      SUM(CASE WHEN t.id IS NOT NULL AND nr.task_id IS NULL THEN 1 ELSE 0 END) AS task_count,
                       SUM(CASE WHEN t.status='validated' THEN 1 ELSE 0 END) AS validated
                       FROM fixture_projects f JOIN projects p ON p.id=f.project_id
-                      LEFT JOIN tasks t ON t.project_id=p.id GROUP BY p.id ORDER BY p.id""")]
+                      LEFT JOIN tasks t ON t.project_id=p.id LEFT JOIN native_reviews nr ON nr.task_id=t.id GROUP BY p.id ORDER BY p.id""")]
+            for p in projects:
+                p["automation_mode"] = self.policy.mode(db, p["id"])
+                registered = enrollment(db, p["id"])
+                p["enrollment"] = registered["fingerprint"] if registered else None
             selected = project or (projects[0]["id"] if projects else None)
             if selected is not None and selected not in {p["id"] for p in projects}:
                 raise ValueError("Unknown operator project")
@@ -597,14 +772,19 @@ class OperatorConsole:
             active = db.execute("SELECT attempt_id FROM leases").fetchone()
             decisions = [d for d in self.ledger.managed.inbox() if d["state"] == "pending" and
                          d["category"] in ("requirement","implementation","review","validation","security","approval")]
-            scope = self.native.mvp_scope() if self.native and selected == mvp.PROJECT else None
+            scope = (self.native.release_scope() if self.native._release else self.native.mvp_scope()) if (
+                self.native and selected == self.native._binding.project_id) else None
+            approval_bound = scope and (self.native.release_approved(scope) if self.native._release else self.native.mvp_approved(scope))
             return {"selected": selected, "projects": projects, "tasks": tasks, "batches": batches,
                     "active": active[0] if active else None, "running": self.admitted(db), "attempts": attempts,
                     "worker": self.monitor, "mode": "codex" if self.native else "fixture", "runner": self.last_result,
                     "native_batch": scope,
-                    "native_approval_bound": bool(scope and self.native.mvp_approved(scope)),
+                    "native_approval_bound": bool(approval_bound),
                     "native_turns_used": self.native.dispatched_count(db) if scope else None,
-                    "capacity": capacity, "inbox": decisions, "deliveries": delivery, "activity": activity}
+                    "capacity": capacity, "inbox": decisions, "deliveries": delivery, "activity": activity,
+                    "recovery": self.recovery if active else None, "automation": self.policy.status(db, selected),
+                    "queue_project": db.execute("SELECT project FROM operator_state WHERE id=1").fetchone()[0],
+                    "managed_root": str(self.ledger.managed.worktrees.root)}
 
 
 def router(console):
@@ -619,7 +799,7 @@ def router(console):
     def checked(func, *args):
         try:
             return func(*args)
-        except (ValueError, WorkspaceError, TransitionError, sqlite3.IntegrityError) as exc:
+        except (ValueError, WorkspaceError, TransitionError, sqlite3.IntegrityError, OSError, subprocess.SubprocessError) as exc:
             raise HTTPException(409, str(exc)) from exc
 
     @api.get("/state")
@@ -633,6 +813,26 @@ def router(console):
     @api.post("/projects", dependencies=operator)
     def project(body: ProjectInput):
         return checked(console.register, body)
+
+    @api.post("/enrollment-preview", dependencies=operator)
+    def enrollment(body: EnrollmentInput):
+        return checked(enrollment_preview, console.ledger.managed.worktrees, body)
+
+    @api.post("/enrollment-plan", dependencies=operator)
+    def enrollment_plan(body: EnrollmentInput):
+        scope = checked(prepare_scope, console.ledger.managed.worktrees, body)
+        return {"state": "authorization_required", "fingerprint": fingerprint(scope), "scope": scope}
+
+    @api.post("/enrollments", dependencies=operator)
+    def enroll(body: EnrollmentApproval):
+        return checked(activate, console, body.scope, body.fingerprint)
+
+    @api.post("/validate/{attempt}", dependencies=operator)
+    async def validate(attempt: str, body: ReconcileInput):
+        try:
+            return {"status": await console.validate_candidate(console.candidate(attempt)["task"], attempt, manual=True)}
+        except (ValueError, WorkspaceError, TransitionError) as exc:
+            raise HTTPException(409, str(exc)) from exc
 
     @api.post("/batches", dependencies=operator)
     def intake(body: BatchInput):

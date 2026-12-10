@@ -60,6 +60,10 @@ def application(ledger: TaskLedger, *, assets: Path | None = None,
                         scope = worker.mvp_scope()
                         if scope is not None and not worker.mvp_approved(scope):
                             raise ValueError("Owner approval must match the exact prepared native batch")
+                        if worker._release:
+                            exact = worker.release_scope()
+                            if not exact or not worker.release_approved(exact):
+                                raise ValueError("Owner approval must match the exact enrolled native batch")
                         blockers = set((await worker.readiness()).execution_blockers)
                         if blockers != {pilot.ExecutionBlocker.MILESTONE_LOCK}:
                             raise ValueError("Live execution requires matching runtime, rule, repository, and containment evidence")
@@ -116,14 +120,19 @@ def main():
         evidence = raw.get("containment")
         if evidence is not None:
             evidence["results"] = frozenset(evidence["results"])
+            if "review_results" in evidence:
+                evidence["review_results"] = frozenset(evidence["review_results"])
             evidence = pilot.ContainmentEvidence(**evidence)
         binding = pilot.PilotBinding(Path(raw["executable"]), Path(raw["profile_home"]),
                                      raw["repository_token"], raw["account_scope"], evidence,
                                      raw.get("project_id", pilot.PILOT_PROJECT), raw.get("approved_scope"))
         # The existing ledger and its canonical fixture root must travel together.
-        if not (data / "pilot.sqlite3").is_file():
-            parser.error("Pilot settings require the existing pilot.sqlite3 in its enrolled fixture root")
-        ledger = TaskLedger(data / "pilot.sqlite3", fixture_root=data)
+        if (data / "pilot.sqlite3").is_file():
+            ledger = TaskLedger(data / "pilot.sqlite3", fixture_root=data)
+        elif (data / "operator.sqlite3").is_file() and (data / "fixtures").is_dir():
+            ledger = TaskLedger(data / "operator.sqlite3", fixture_root=data / "fixtures")
+        else:
+            parser.error("Native settings require the exact existing enrolled ledger and managed workspace root")
     else:
         binding = None
         fixtures = data / "fixtures"

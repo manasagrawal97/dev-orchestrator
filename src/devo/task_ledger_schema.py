@@ -1,6 +1,6 @@
 """Versioned SQLite schema for automation-first work."""
 
-VERSION = 6
+VERSION = 7
 
 SCHEMA = """
 CREATE TABLE projects (
@@ -270,4 +270,22 @@ EXISTS (
           )
           ELSE p.status <> 'completed' END
 )
+"""
+
+
+MIGRATION_7 = """
+CREATE TABLE native_enrollments (
+    project_id TEXT PRIMARY KEY REFERENCES projects(id),
+    fingerprint TEXT NOT NULL,
+    policy TEXT NOT NULL
+);
+CREATE TABLE native_reviews (
+    task_id TEXT PRIMARY KEY REFERENCES tasks(id),
+    producer_attempt TEXT NOT NULL UNIQUE REFERENCES attempts(id),
+    docket TEXT NOT NULL,
+    fingerprint TEXT NOT NULL,
+    verdict TEXT,
+    review_attempt TEXT UNIQUE REFERENCES attempts(id),
+    findings TEXT
+);
 """

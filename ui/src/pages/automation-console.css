@@ -662,3 +662,23 @@
   padding: 21px 16px;
   }
 }
+
+.op-attention {
+  align-items: center;
+  background: var(--op-panel, #172733);
+  border: 1px solid #456072;
+  border-radius: 12px;
+  display: flex;
+  gap: 16px;
+  justify-content: space-between;
+  margin: 0 0 18px;
+  padding: 12px 16px;
+}
+
+.op-attention-needed { border-color: #b2884c; }
+.op-attention small { display: block; margin-top: 5px; }
+.op-mvp-metrics { grid-template-columns: repeat(4, minmax(0, 1fr)); }
+
+@media (max-width: 650px) {
+  .op-mvp-metrics { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+}

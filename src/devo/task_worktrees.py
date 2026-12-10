@@ -47,6 +47,8 @@ class FixtureRepository:
     base: str
     common: Path
     primary: Path
+    integration: str = "main"
+    development: str = "devo-task"
 
 
 @dataclass(frozen=True)
@@ -143,6 +145,30 @@ class FixtureWorktrees:
         (folder / "tasks").mkdir()
         return self.repository(token, base)
 
+    def import_repository(self, source, base, token, *, workspace, branch, development_prefix):
+        folder = self.root / token
+        if workspace != folder:
+            raise WorkspaceError(f"Set the managed workspace to {folder.parent} / the directory supplied in the enrollment")
+        folder.mkdir()
+        primary, common = folder / "primary", folder / "common.git"
+        primary.mkdir()
+        self._git(primary, "init", "--initial-branch=" + branch)
+        self._git(primary, "-c", "protocol.file.allow=always", "fetch", "--no-tags",
+                  "--no-write-fetch-head", "--", str(source), base)
+        if self._git(primary, "update-ref", f"refs/heads/{branch}", base):
+            raise WorkspaceError("Could not create the isolated baseline")
+        self._git(primary, "reset", "--hard", base)
+        self._git(folder, "clone", "--bare", "--no-local", str(primary), str(common))
+        self._git(common, "config", "--remove-section", "remote.origin")
+        config = sha256((common / "config").read_bytes()).hexdigest()
+        (folder / "owner.json").write_text(json.dumps({"token": token, "base": base, "configuration": config,
+                                        "integration": branch, "development": development_prefix}), encoding="utf-8")
+        (folder / "tasks").mkdir()
+        (folder / "review").mkdir()
+        repo = self.repository(token, base)
+        self.tree_entries(common, base)
+        return repo
+
     def repository(self, token: str, base: str) -> FixtureRepository:
         if not re.fullmatch(r"[0-9a-f]{32}", token) or not _OID.fullmatch(base):
             raise WorkspaceError("Invalid repository identity")
@@ -154,7 +180,16 @@ class FixtureWorktrees:
             "token": token, "base": base,
             "configuration": sha256(self._inside(common / "config").read_bytes()).hexdigest(),
         }
-        if json.loads(marker.read_text(encoding="utf-8")) != expected:
+        identity = json.loads(marker.read_text(encoding="utf-8"))
+        integration = identity.get("integration", "main")
+        development = identity.get("development", "devo-task")
+        if "integration" in identity or "development" in identity:
+            for ref in (integration, development):
+                if not isinstance(ref, str) or not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._/-]{0,119}", ref):
+                    raise WorkspaceError("Invalid managed branch namespace")
+                self._git(common, "check-ref-format", f"refs/heads/{ref}")
+            expected.update(integration=integration, development=development)
+        if identity != expected:
             raise WorkspaceError("Disposable repository identity or configuration changed")
         if any(os.path.lexists(common / name) for name in (
             "objects/info/alternates", "objects/info/http-alternates", "config.worktree",
@@ -166,13 +201,13 @@ class FixtureWorktrees:
             for directory, folders, files in os.walk(common / name):
                 for entry in folders + files:
                     _plain(Path(directory) / entry)
-        return FixtureRepository(self.root, token, base, common, primary)
+        return FixtureRepository(self.root, token, base, common, primary, integration, development)
 
     def workspace(self, repo: FixtureRepository, token: str) -> TaskWorkspace:
         if not re.fullmatch(r"[0-9a-f]{32}", token):
             raise WorkspaceError("Invalid workspace identity")
         parent = self._inside(self.root / repo.token / "tasks")
-        return TaskWorkspace(parent / token, f"devo-task/{token}", token)
+        return TaskWorkspace(parent / token, f"{repo.development}/{token}", token)
 
     def fixture_file(self, workspace: Path, name: str) -> Path:
         file = workspace.joinpath(*fixture_path(name).split("/"))

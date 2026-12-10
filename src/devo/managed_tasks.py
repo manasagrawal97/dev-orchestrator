@@ -27,7 +27,10 @@ _FIXTURE_CHECK = (
     "ok = sys.stdin.buffer.read().decode('utf-8').strip() == 'READY'; "
     "print('fixture result ready' if ok else 'fixture result failed'); sys.exit(0 if ok else 1)"
 )
+from .native_enrollment import RELEASE_VALIDATION, enrollment
+
 VALIDATION_ID = "fixture-result"
+AUTONOMOUS_VALIDATION_ID = "fixture-task-result"
 _CHECK_ARGV = (sys.executable, "-I", "-B", "-c", _FIXTURE_CHECK)
 PILOT_PROJECT = "devo-live-pilot"
 PILOT_VALIDATIONS = {
@@ -38,8 +41,12 @@ PILOT_VALIDATIONS = {
 PILOT_VALIDATOR_SCRIPT = Path(__file__).with_name("_pilot_validator.py")
 
 
-def _validation_command(task_id, validation_id):
-    if validation_id == VALIDATION_ID:
+def _validation_command(task_id, validation_id, *, db=None):
+    if validation_id == RELEASE_VALIDATION and db is not None:
+        row = enrollment(db, task_id.split("/", 1)[0])
+        if row is not None:
+            return ("devo-enrolled-fixed-validator", json.loads(row["policy"])["validator_sha256"], task_id)
+    if validation_id in (VALIDATION_ID, AUTONOMOUS_VALIDATION_ID):
         return _CHECK_ARGV
     if task_id in PILOT_VALIDATIONS and validation_id == PILOT_VALIDATIONS[task_id][0]:
         return ("devo-pilot-fixed-validator", sha256(PILOT_VALIDATOR_SCRIPT.read_bytes()).hexdigest(), task_id)
@@ -81,7 +88,10 @@ class ManagedTasks:
             scoped = native is not None and (task.validation_id, task.allowed_paths) == (
                 native["validation"], tuple(native["paths"]))
         else:
-            scoped = task.validation_id == VALIDATION_ID
+            scoped = task.validation_id in (VALIDATION_ID, AUTONOMOUS_VALIDATION_ID)
+            if task.validation_id == RELEASE_VALIDATION:
+                row = enrollment(db, task.project_id)
+                scoped = row is not None and set(task.allowed_paths) <= set(json.loads(row["policy"])["paths"])
         if project is None or (task.approval_ref is None and not allow_draft) or not task.allowed_paths or not scoped:
             raise ValueError("Fixture work requires exact path scope, registered validation, and approval evidence")
         paths = tuple(fixture_path(name) for name in task.allowed_paths)
@@ -343,10 +353,22 @@ class ManagedTasks:
             evidence = self._evidence(row)
             if evidence.digest != attempt["candidate_fingerprint"]:
                 raise WorkspaceError("Candidate changed before validation")
+            if db.execute("""SELECT 1 FROM task_validations WHERE attempt_id=? AND digest=?
+                             AND status IN ('running','passed')""", (attempt_id, evidence.digest)).fetchone():
+                raise ValueError("This candidate already has a running or passing validation receipt")
             binding = self._identity(attempt)
-            command = _validation_command(attempt["task_id"], command_id)
-            run_pilot = self._pilot_validator if command_id != VALIDATION_ID else None
-            if command_id != VALIDATION_ID and run_pilot is None:
+            command = _validation_command(attempt["task_id"], command_id, db=db)
+            paths = json.loads(row["paths"])
+            # Ordinary fixtures use result.txt. Scoped autonomous fixtures have one
+            # result file per task so independent results can be combined exactly.
+            validation_input = evidence.validation_input
+            if command_id == AUTONOMOUS_VALIDATION_ID:
+                if len(paths) != 1:
+                    raise ValueError("A fixed result check requires one registered fixture path")
+                validation_input = next((f.content for f in evidence.files if f.path == paths[0]), None)
+            fixed = command_id in (VALIDATION_ID, AUTONOMOUS_VALIDATION_ID)
+            run_pilot = None if fixed else self._pilot_validator
+            if not fixed and run_pilot is None:
                 raise ValueError("The confined pilot validator has not been bound")
             if run_pilot is not None:
                 run_pilot.authorize(row["repository_token"])
@@ -366,7 +388,7 @@ class ManagedTasks:
             if run_pilot is None:
                 completed = subprocess.run(
                     _CHECK_ARGV, cwd=row["path"], env=self.worktrees.fixture_env(), capture_output=True,
-                    input=evidence.validation_input or b"", timeout=timeout,
+                    input=validation_input or b"", timeout=timeout,
                 )
             else:
                 options = {"order_choice": order_choice} if order_choice else {}
@@ -453,7 +475,7 @@ class ManagedTasks:
         row = db.execute("SELECT validation_id FROM fixture_scopes WHERE task_id = ?", (attempt["task_id"],)).fetchone()
         if row is None:
             return None
-        command = _validation_command(attempt["task_id"], row["validation_id"])
+        command = _validation_command(attempt["task_id"], row["validation_id"], db=db)
         rows = db.execute("""
             SELECT v.command, v.exit_code, v.started_at, v.finished_at,
                    d.request_id, d.response_authority, d.responded_at

@@ -1,13 +1,13 @@
 """SQLite-backed trusted publication mode for managed disposable worktrees."""
 
-from contextlib import closing
+from contextlib import closing, nullcontext
 from hashlib import sha256
 import json
 from pathlib import Path
 from uuid import uuid4
 
 from . import mvp_batch as mvp
-from .fixture_delivery_git import FixtureGit, MAIN, OID, TASK_REF
+from .fixture_delivery_git import FixtureGit, OID, TASK_REF
 from .git_delivery import MAX_SECRET_SCAN_BYTES, _is_forbidden_path, secret_signal_types
 from .task_worktrees import WorkspaceError
 
@@ -35,8 +35,8 @@ class ManagedTaskDelivery:
             raise ValueError("An enrolled disposable project is required")
         return row
 
-    def provision_fixture_remote(self, project_id: str) -> Path:
-        with self.ledger._write() as db:
+    def provision_fixture_remote(self, project_id: str, *, transaction=None) -> Path:
+        with (self.ledger._write() if transaction is None else nullcontext(transaction)) as db:
             repo = self.managed._repository(self._project(db, project_id))
             if db.execute("SELECT 1 FROM fixture_delivery_targets WHERE project_id = ?", (project_id,)).fetchone():
                 raise ValueError("Fixture receiver is already enrolled")
@@ -55,6 +55,16 @@ class ManagedTaskDelivery:
         identity = remote.stat()
         if (identity.st_dev, identity.st_ino) != (target["remote_device"], target["remote_inode"]):
             raise WorkspaceError("Fixture receiver directory identity changed")
+        head = self.git._run(remote, "symbolic-ref", "HEAD").stdout.decode("ascii").strip()
+        if head != f"refs/heads/{repo.integration}":
+            raise WorkspaceError("Receiver integration branch changed")
+        from .native_enrollment import enrollment
+        entry = enrollment(db, project_id)
+        if entry is not None:
+            plan = json.loads(entry["policy"])
+            if (plan["development_prefix"], plan["integration_branch"], Path(plan["workspace_root"])) != (
+                    repo.development, repo.integration, repo.common.parent):
+                raise WorkspaceError("Managed branches or workspace differ from approved enrollment")
         return repo, remote
 
     def destination(self, attempt_id: str) -> str:
@@ -168,7 +178,7 @@ class ManagedTaskDelivery:
         if row["state"] == "blocked":
             return True
         repo, remote = self._target(db, row["project_id"])
-        if repo.token != row["repository_token"] or not TASK_REF.fullmatch(row["destination"]):
+        if repo.token != row["repository_token"] or not self.git.is_task_ref(repo, row["destination"]):
             raise WorkspaceError("Stored authorization differs from the enrolled repository or ref")
         try:
             observed = self.git.ref(remote, row["destination"])
@@ -231,7 +241,7 @@ class ManagedTaskDelivery:
         if row["state"] != "published" or self.git.ref(remote, row["destination"]) != row["commit_id"]:
             raise ValueError("An exact prior fixture publication is required")
         self.git.verify_commit(remote, row["commit_id"], self._raw_commit(row))
-        current = self.git.ref(remote, MAIN)
+        current = self.git.ref(remote, f"refs/heads/{repo.integration}")
         if current is None or (tip is not None and tip != current) or not self.git.contains(remote, row["commit_id"], current):
             raise ValueError("Published commit is absent from the authorized integration baseline")
         return repo, remote, current
@@ -247,6 +257,89 @@ class ManagedTaskDelivery:
                            (tip, self.ledger.now(), intent))
                 self._history(db, row, "integrated", base=tip, authority=authority)
             return tip
+
+    def integrate_fixture(self, intent: str, *, authority: str, combined_validate=None) -> str:
+        """Validate and fast-forward only an enrolled local fixture receiver."""
+        ledger = self.ledger
+        with ledger._write() as db:
+            from .native_enrollment import REVIEW_AUTHORITY, enrollment
+            row = self._request(db, intent)
+            native = enrollment(db, row["project_id"])
+            validation_policy = None
+            if native is not None:
+                if authority != REVIEW_AUTHORITY or combined_validate is None:
+                    raise ValueError("Native autonomous integration requires its pinned combined validator")
+                validation_policy = native["fingerprint"]
+            if row["state"] != "published" or row["authority"] != authority or not authority.strip():
+                raise ValueError("Integration requires the exact trusted fixture publication authority")
+            repo, remote = self._target(db, row["project_id"])
+            if repo.token != row["repository_token"] or self.git.ref(remote, row["destination"]) != row["commit_id"]:
+                raise WorkspaceError("Published fixture candidate changed before integration")
+            self.git.verify_commit(remote, row["commit_id"], self._raw_commit(row))
+            if row["integrated_tip"] is not None:
+                self._integrated(db, row)
+                return row["integrated_tip"]
+            prior = db.execute("""SELECT detail FROM history WHERE attempt_id=? AND kind='delivery_integration_planned'""",
+                               (row["attempt_id"],)).fetchone()
+            if prior is None:
+                base = self.git.ref(remote, f"refs/heads/{repo.integration}")
+                if base is None or not self.git.contains(remote, row["base"], base):
+                    raise WorkspaceError("Current integration base does not descend from the reviewed candidate base")
+                if self.git.contains(remote, row["commit_id"], base):
+                    raise WorkspaceError("Publication was integrated without a recorded combined validation")
+                current = self.managed.worktrees.tree_entries(remote, base)
+                candidate = self.managed.worktrees.tree_entries(remote, row["commit_id"])
+                reviewed_base = self.managed.worktrees.tree_entries(remote, row["base"])
+                changed = {name for name in candidate.keys() | reviewed_base.keys()
+                           if candidate.get(name) != reviewed_base.get(name)}
+                if not changed or any(current.get(name) != reviewed_base.get(name) for name in changed):
+                    raise WorkspaceError("Integration requires disjoint changes or a verified dependent baseline")
+                expected = {name: current[name] for name in current.keys() - changed}
+                expected.update((name, candidate[name]) for name in changed if name in candidate)
+                tree = self.git.fixture_merge(remote, base, row["commit_id"], check_fixture_results=combined_validate is None)
+                if self.managed.worktrees.tree_entries(remote, tree) != expected:
+                    raise WorkspaceError("Combined tree differs from the exact reviewed changes")
+                if combined_validate is not None:
+                    combined_validate(remote, tree, base, row["commit_id"])
+                stamp = int(ledger.now())
+                raw = self._integration_commit(base, row["commit_id"], tree, intent, stamp)
+                commit = self.git.commit_id(raw)
+                self.git.write_commit(remote, commit, raw)
+                self._history(db, row, "integration_planned", base=base, tree=tree, commit=commit,
+                              stamp=stamp, combined_validation="passed", validation_policy=validation_policy)
+            else:
+                plan = json.loads(prior["detail"])
+                if plan["combined_validation"] != "passed" or plan.get("validation_policy") != validation_policy:
+                    raise WorkspaceError("The recorded combined validation no longer matches its authorized policy")
+                base, tree, commit, stamp = (plan[key] for key in ("base", "tree", "commit", "stamp"))
+                raw = self._integration_commit(base, row["commit_id"], tree, intent, stamp)
+        # The validated plan must be durable before moving the local branch.
+        with ledger._write() as db:
+            current = self._request(db, intent)
+            _, current_remote = self._target(db, row["project_id"])
+            if (current != row or current_remote != remote or self.git.ref(remote, row["destination"]) != row["commit_id"]
+                    or db.execute("SELECT 1 FROM leases").fetchone()):
+                raise WorkspaceError("Publication or runner ownership changed during integration")
+            self.git.verify_commit(remote, commit, raw)
+            head = self.git.ref(remote, f"refs/heads/{repo.integration}")
+            if head == base:
+                if repo.integration == "main":
+                    self.git.advance_fixture_main(remote, old=base, new=commit)
+                else:
+                    self.git.advance_fixture_main(remote, old=base, new=commit, integration=repo.integration)
+            elif head != commit:
+                raise WorkspaceError("Integration branch moved outside the exact validated plan")
+            self._integrated(db, row, tip=commit)
+            db.execute("UPDATE task_deliveries SET integrated_tip=?,integrated_at=? WHERE id=?",
+                       (commit, ledger.now(), intent))
+            self._history(db, row, "integrated", base=commit, authority=authority, combined_validation="passed")
+            return commit
+
+    @staticmethod
+    def _integration_commit(base, task_commit, tree, intent, stamp):
+        identity = f"Devo Trusted Fixture <fixture@example.invalid> {stamp} +0000"
+        return (f"tree {tree}\nparent {base}\nparent {task_commit}\nauthor {identity}\n"
+                f"committer {identity}\n\nIntegrate validated fixture intent {intent}\n").encode()
 
     def verify_baseline(self, db, task_id: str, base: str) -> None:
         dependencies = db.execute("""
@@ -273,7 +366,7 @@ class ManagedTaskDelivery:
                     or not self.git.contains(remote, base, current)):
                 raise WorkspaceError("Approved base is no longer on the fixture integration branch")
 
-    def approve_baseline(self, task_id: str, base: str, *, approval_ref: str) -> None:
+    def approve_baseline(self, task_id: str, base: str, *, approval_ref: str, preserve_batch_approval=False) -> None:
         if not OID.fullmatch(base) or not approval_ref.strip():
             raise ValueError("Explicit base and replacement approval evidence are required")
         with self.ledger._write() as db:
@@ -301,7 +394,7 @@ class ManagedTaskDelivery:
             db.execute("UPDATE fixture_scopes SET approved_base = ? WHERE task_id = ?", (base, task_id))
             # The native enrollment and its correction policy retain the batch
             # approval. The exact integration base and its approval are separate.
-            task_approval = task["approval_ref"] if task["project_id"] == mvp.PROJECT else approval_ref
+            task_approval = task["approval_ref"] if task["project_id"] == mvp.PROJECT or preserve_batch_approval else approval_ref
             db.execute("UPDATE tasks SET approval_ref = ?, updated_at = ? WHERE id = ?",
                        (task_approval, self.ledger.now(), task_id))
             self.ledger._history(db, task_id, None, "approved_integration_baseline",

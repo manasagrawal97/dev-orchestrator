@@ -35,8 +35,9 @@ class NativeFixturePeer(Peer):
         return {"turn": turn}
 
 
-@pytest.mark.parametrize("recover_after_restart", [False, True])
-def test_native_batch_is_exact_and_dispatches_only_with_owner_scope(tmp_path, monkeypatch, recover_after_restart):
+@pytest.mark.parametrize("recovery", [None, "operator", "automatic"])
+def test_native_batch_is_exact_and_dispatches_only_with_owner_scope(tmp_path, monkeypatch, recovery):
+    recover_after_restart = recovery is not None
     data = tmp_path / "mvp"
     receipt = mvp.prepare(data)
     assert len(receipt["tasks"]) == 20 and receipt["max_turns"] == 26
@@ -115,8 +116,21 @@ def test_native_batch_is_exact_and_dispatches_only_with_owner_scope(tmp_path, mo
             with pytest.raises(ValueError, match="cannot prove interruption"):
                 await recovered_console.recover(held)
             assert restarted.active_attempt() == held
-            peer.thread["turns"][-1]["status"] = "completed"
-            assert await recovered_console.recover(held) == "candidate"
+            if recovery == "automatic":
+                await recovered_console.native.verify_runtime()
+                recovered_console.queue(QueueInput(running=True, confirm=True))
+                await recovered_console.reconcile_automatically(held)
+                assert recovered_console.recovery and restarted.active_attempt() == held
+                peer.thread["turns"][-1]["id"] = "different-native-turn"
+                peer.thread["turns"][-1]["status"] = "completed"
+                await recovered_console.reconcile_automatically(held)
+                assert recovered_console.recovery and restarted.active_attempt() == held
+                peer.thread["turns"][-1]["id"] = "turn-mvp-test"
+                await recovered_console.reconcile_automatically(held)
+                assert recovered_console.recovery is None
+            else:
+                peer.thread["turns"][-1]["status"] = "completed"
+                assert await recovered_console.recover(held) == "candidate"
             assert restarted.active_attempt() is None
             with pytest.raises(ValueError, match="No exact native turn"):
                 await recovered_console.recover(held)

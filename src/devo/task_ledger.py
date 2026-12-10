@@ -16,7 +16,7 @@ from uuid import uuid4
 
 from .managed_tasks import ManagedTasks
 from .capacity_policy import BACKOFF_SECONDS, FRESH_SECONDS, MAX_RESUMES, assess_capacity, next_check
-from .task_ledger_schema import MIGRATION_2, MIGRATION_3, MIGRATION_4, MIGRATION_5, MIGRATION_6, SCHEMA, UNMET, VERSION
+from .task_ledger_schema import MIGRATION_2, MIGRATION_3, MIGRATION_4, MIGRATION_5, MIGRATION_6, MIGRATION_7, SCHEMA, UNMET, VERSION
 from .worker import (
     AccountCapacity, AccountState, CapacityIdentity, EventKind, FailureScope, NativeSession, NativeTurn,
     OutcomeStatus, SessionInspection, SessionState, TerminalOutcome, WorkerEvent,
@@ -120,7 +120,7 @@ class TaskLedger:
                 db.execute(f"PRAGMA application_id = {_APPLICATION_ID}")
             elif not 1 <= version <= VERSION or app_id != _APPLICATION_ID:
                 raise ValueError(f"Unsupported task ledger database (schema version {version})")
-            for target, migration in ((2, MIGRATION_2), (3, MIGRATION_3), (4, MIGRATION_4), (5, MIGRATION_5), (6, MIGRATION_6)):
+            for target, migration in ((2, MIGRATION_2), (3, MIGRATION_3), (4, MIGRATION_4), (5, MIGRATION_5), (6, MIGRATION_6), (7, MIGRATION_7)):
                 if version < target:
                     for statement in migration.split(";"):
                         if statement.strip():
@@ -268,6 +268,8 @@ class TaskLedger:
         self, owner: str, group: str, identity: CapacityIdentity, capacity: AccountCapacity | None,
         *, lease_seconds: float, metadata_error: str | None = None,
         admit: Callable[[sqlite3.Connection], bool] | None = None,
+        admit_task: Callable[[sqlite3.Connection, sqlite3.Row], bool] | None = None,
+        project: str | None = None,
     ) -> tuple[Claim | None, str]:
         _nonempty(owner, "Owner")
         _nonempty(group, "Capacity group")
@@ -305,7 +307,7 @@ class TaskLedger:
             )
             if assessment.blocker:
                 return None, "capacity_wait" if wake is not None else assessment.blocker
-            return self._claim_task(db, owner, group, now, lease_seconds, identity, observation)
+            return self._claim_task(db, owner, group, now, lease_seconds, identity, observation, admit_task, project)
 
     def _record_scheduled_capacity(
         self, db: sqlite3.Connection, group: str, identity: CapacityIdentity,
@@ -376,7 +378,7 @@ class TaskLedger:
             raise TransitionError("Capacity group is bound to a different account scope")
         return row
 
-    def _eligible_task(self, db: sqlite3.Connection, group: str, *, scheduled: bool) -> sqlite3.Row | None:
+    def _eligible_task(self, db: sqlite3.Connection, group: str, *, scheduled: bool, project: str | None = None) -> sqlite3.Row | None:
         return db.execute(f"""
             SELECT t.*, p.workspace, p.capacity_group,
                    fp.root AS fixture_root, fp.token AS fixture_repo, COALESCE(fs.approved_base, fp.base) AS fixture_base,
@@ -384,12 +386,12 @@ class TaskLedger:
             FROM tasks t JOIN projects p ON p.id = t.project_id
             LEFT JOIN fixture_projects fp ON fp.project_id = p.id
             LEFT JOIN fixture_scopes fs ON fs.task_id = t.id
-            WHERE p.capacity_group = ? AND t.approval_ref IS NOT NULL AND NOT {UNMET}
-              AND (fp.project_id IS NULL OR (? AND fs.task_id IS NOT NULL))
+            WHERE p.capacity_group = ? AND (? IS NULL OR t.project_id = ?) AND t.approval_ref IS NOT NULL AND NOT {UNMET}
+              AND (fp.project_id IS NULL OR (? AND (fs.task_id IS NOT NULL OR EXISTS(SELECT 1 FROM native_reviews n WHERE n.task_id=t.id))))
               AND (t.status = 'pending' OR (? AND t.status = 'blocked' AND t.reason = 'waiting_capacity')
                    OR (? AND t.status = 'waiting_decision' AND t.reason = 'decision_answered'))
             ORDER BY t.priority DESC, t.ordinal LIMIT 1
-        """, (group, scheduled and self.managed is not None, scheduled, scheduled)).fetchone()
+        """, (group, project, project, scheduled and self.managed is not None, scheduled, scheduled)).fetchone()
 
     @staticmethod
     def _scope_digest(task: sqlite3.Row) -> str:
@@ -405,8 +407,10 @@ class TaskLedger:
     def _claim_task(
         self, db: sqlite3.Connection, owner: str, group: str, now: float, lease_seconds: float,
         identity: CapacityIdentity | None = None, observation: int | None = None,
+        admit_task: Callable[[sqlite3.Connection, sqlite3.Row], bool] | None = None,
+        project: str | None = None,
     ) -> tuple[Claim | None, str]:
-        task = self._eligible_task(db, group, scheduled=identity is not None)
+        task = self._eligible_task(db, group, scheduled=identity is not None, project=project)
         if task is None:
             return None, "idle"
         attempt = uuid4().hex
@@ -449,6 +453,8 @@ class TaskLedger:
                     self._task_state(db, task["id"], "blocked", "decision_binding_mismatch")
                     return None, "resume_blocked"
                 answers = tuple(item["response"] for item in decisions)
+        if admit_task is not None and not admit_task(db, task):
+            return None, "task_policy_hold"
         db.execute("""
             INSERT INTO attempts (id, task_id, phase, created_at, updated_at, previous_attempt_id,
                                   workspace, approval_ref, scope_digest, capacity_group, capacity_observation_id,
@@ -576,7 +582,7 @@ class TaskLedger:
                 if self.managed is not None:
                     self.managed.bind_decision(db, attempt, json.dumps(event.request_id), event)
 
-    def finish(self, claim: Claim, event: WorkerEvent) -> str:
+    def finish(self, claim: Claim, event: WorkerEvent, *, review_text=None) -> str:
         outcome = event.outcome
         if event.kind is not EventKind.TERMINAL:
             raise TransitionError("Slot release requires a terminal worker event")
@@ -620,7 +626,11 @@ class TaskLedger:
                     self._capacity_history(db, attempt["capacity_group"])
             else:
                 status, reason = "failed", str(outcome.status)
-            if self.managed is not None:
+            from .native_review import finish as finish_review, job
+            review = job(db, claim.task_id)
+            if review is not None and status == "candidate":
+                status, reason = finish_review(self, db, attempt, review, review_text)
+            elif self.managed is not None:
                 status, reason = self.managed.on_terminal(db, attempt, status, reason)
             db.execute("UPDATE attempts SET provider_outcome = ? WHERE id = ?",
                        (outcome.status, claim.attempt_id))
