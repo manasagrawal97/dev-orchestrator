@@ -17,6 +17,7 @@ from .project_planning import (
     QueueItem,
     WorkerReview,
     WorkerRun,
+    _write_text_atomically,
     list_codex_worker_runs,
     load_codex_worker_review,
     load_execution_queue,
@@ -700,7 +701,7 @@ def delivery_runner_schedule_status_path(project_name: str, workspace_root: Path
 
 def delivery_runner_schedule_wrapper_path(project_name: str, workspace_root: Path | None = None) -> Path:
     safe_project = re.sub(r"[^A-Za-z0-9_.-]+", "-", project_name).strip("-") or "project"
-    return delivery_runner_schedule_directory(project_name, workspace_root=workspace_root) / f"runner-watch-{safe_project}.cmd"
+    return delivery_runner_schedule_directory(project_name, workspace_root=workspace_root) / f"runner-watch-{safe_project}.pyw"
 
 
 def delivery_runner_schedule_log_path(project_name: str, workspace_root: Path | None = None) -> Path:
@@ -2038,7 +2039,7 @@ def build_delivery_runner_schedule_plan(
         "/TN",
         resolved_task_name,
         "/TR",
-        f'cmd.exe /c "{wrapper_path}"',
+        f'"{_runner_schedule_pythonw_path()}" -I "{wrapper_path}"',
         "/SC",
         "MINUTE",
         "/MO",
@@ -2098,8 +2099,14 @@ def install_delivery_runner_schedule(
         enable=enable,
         workspace_root=root,
     )
-    schedule_dir = delivery_runner_schedule_directory(project_name, workspace_root=root)
-    schedule_dir.mkdir(parents=True, exist_ok=True)
+    if not dry_run:
+        if os.name != "nt":
+            msg = "Windows Task Scheduler commands require Windows. Use --dry-run on non-Windows systems."
+            raise ValueError(msg)
+        pythonw_path = _runner_schedule_pythonw_path()
+        if not pythonw_path.is_file():
+            msg = f"Cannot install a silent runner because pythonw.exe was not found at {pythonw_path}."
+            raise ValueError(msg)
     _write_runner_schedule_wrapper(plan)
     now = datetime.now(UTC)
     action_result = "dry_run"
@@ -2108,9 +2115,6 @@ def install_delivery_runner_schedule(
     installed: bool | None = False
     enabled: bool | None = enable
     if not dry_run:
-        if os.name != "nt":
-            msg = "Windows Task Scheduler commands require Windows. Use --dry-run on non-Windows systems."
-            raise ValueError(msg)
         create_result = _run_scheduler_command(plan.scheduler_create_args)
         if create_result.returncode != 0:
             action_result = create_result.stderr.strip() or create_result.stdout.strip() or "scheduler create failed"
@@ -3487,35 +3491,36 @@ def _default_devo_executable() -> Path:
     return executable
 
 
-def _quote_cmd_path(value: str | Path) -> str:
-    return f'"{value}"'
+def _runner_schedule_pythonw_path() -> Path:
+    pythonw_path = Path(sys.executable).with_name("pythonw.exe")
+    if pythonw_path.is_file():
+        return pythonw_path
+    return Path(sys.base_prefix) / "pythonw.exe"
 
 
-def _write_runner_schedule_wrapper(plan: DeliveryRunnerSchedulePlan) -> Path:
+def _write_runner_schedule_wrapper(plan: DeliveryRunnerSchedulePlan) -> None:
     wrapper_path = Path(plan.wrapper_path)
     wrapper_path.parent.mkdir(parents=True, exist_ok=True)
-    runner_args = " ".join(_quote_cmd_arg(arg) for arg in plan.runner_watch_command[1:])
-    content = "\n".join(
-        [
-            "@echo off",
-            f"cd /d {_quote_cmd_path(plan.working_directory)}",
-            (
-                f"{_quote_cmd_path(plan.devo_executable)} {runner_args} "
-                f">> {_quote_cmd_path(plan.log_path)} 2>&1"
-            ),
-            "",
-        ]
-    )
-    wrapper_path.write_text(content, encoding="utf-8")
-    return wrapper_path
+    content = f"""\
+import subprocess
 
-
-def _quote_cmd_arg(value: str) -> str:
-    if not value:
-        return '""'
-    if re.search(r"\s|[&()^=;!'+,`~]", value):
-        return '"' + value.replace('"', '""') + '"'
-    return value
+with open({plan.log_path!r}, "a", encoding="utf-8") as log:
+    try:
+        result = subprocess.run(
+            {plan.runner_watch_command!r},
+            cwd={plan.working_directory!r},
+            stdin=subprocess.DEVNULL,
+            stdout=log,
+            stderr=subprocess.STDOUT,
+            creationflags=subprocess.CREATE_NO_WINDOW,
+            check=False,
+        )
+    except OSError as exc:
+        print(f"Could not start the scheduled runner: {{exc}}", file=log)
+        raise SystemExit(1)
+raise SystemExit(result.returncode)
+"""
+    _write_text_atomically(wrapper_path, content)
 
 
 def _run_scheduler_command(args: list[str]) -> subprocess.CompletedProcess[str]:

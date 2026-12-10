@@ -1214,6 +1214,8 @@ def test_delivery_runner_schedule_plan_prints_without_installing(tmp_path: Path,
 
     assert result.exit_code == 0, result.output
     assert "Scheduled task: DevoTrustedRunner-sample" in result.output
+    assert "pythonw.exe" in result.output
+    assert "runner-watch-sample.pyw" in result.output
     assert "runner-watch --project sample --approver Manas --once --confirm-runner-watch" in result.output
     assert not (workspace / "projects" / "sample" / "delivery" / "runner-schedule").exists()
 
@@ -1270,12 +1272,18 @@ def test_delivery_runner_schedule_install_dry_run_does_not_call_scheduler(tmp_pa
     schedule_dir = workspace / "projects" / "sample" / "delivery" / "runner-schedule"
     config = json.loads((schedule_dir / "runner-schedule-config.json").read_text(encoding="utf-8"))
     status = json.loads((schedule_dir / "runner-schedule-status.json").read_text(encoding="utf-8"))
-    wrapper = (schedule_dir / "runner-watch-sample.cmd").read_text(encoding="utf-8")
+    wrapper_path = schedule_dir / "runner-watch-sample.pyw"
+    wrapper = wrapper_path.read_text(encoding="utf-8")
     assert config["task_name"] == "DevoTrustedRunner-sample"
     assert config["enabled"] is False
     assert config["last_action"] == "install_dry_run"
     assert status["installed"] is False
-    assert "delivery runner-watch --project sample --approver Manas --once --confirm-runner-watch" in wrapper
+    assert config["wrapper_path"] == str(wrapper_path)
+    compile(wrapper, str(wrapper_path), "exec")
+    assert "'delivery', 'runner-watch', '--project', 'sample', '--approver', 'Manas'" in wrapper
+    assert "'--once', '--confirm-runner-watch'" in wrapper
+    assert "creationflags=subprocess.CREATE_NO_WINDOW" in wrapper
+    assert "raise SystemExit(result.returncode)" in wrapper
 
 
 def test_delivery_runner_schedule_install_writes_config_status_and_defaults_disabled(tmp_path: Path, monkeypatch) -> None:
@@ -1316,8 +1324,13 @@ def test_delivery_runner_schedule_install_writes_config_status_and_defaults_disa
     assert config["last_action"] == "install"
     assert status["installed"] is True
     assert status["enabled"] is False
-    assert any("/Create" in call for call in calls)
-    assert any("/DISABLE" in call for call in calls)
+    create_call, disable_call = calls
+    assert create_call[1] == "/Create"
+    assert create_call[create_call.index("/TR") + 1] == (
+        f'"{delivery_module._runner_schedule_pythonw_path()}" -I "{config["wrapper_path"]}"'
+    )
+    assert create_call[create_call.index("/MO") + 1] == "5"
+    assert "/DISABLE" in disable_call
 
 
 def test_delivery_runner_schedule_install_enable_flag_enables_task(tmp_path: Path, monkeypatch) -> None:
